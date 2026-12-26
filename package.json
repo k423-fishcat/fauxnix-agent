@@ -1,0 +1,71 @@
+{
+  "name": "fauxnix-agent",
+  "version": "2.4.0",
+  "description": "Windows MCP server and CLI for agents: direct argv and stdin, Bash-style commands and persistent sessions.",
+  "type": "module",
+  "bin": {
+    "fauxnix": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "tsc",
+    "postbuild": "node -e \"const fs=require('node:fs');for(const f of ['scripts/build-facade-sea.mjs','scripts/build-mcp.mjs'])if(fs.existsSync(f))require('node:child_process').execFileSync(process.execPath,[f],{stdio:'inherit'})\"",
+    "build:engine": "tsc --noEmit && node scripts/build-mcp.mjs --engine-only",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run release:check -- --require-tag && npm run typecheck && npm run typecheck:test && npm test && npm run test:package",
+    "release:check": "node scripts/release-check.mjs",
+    "test": "vitest run",
+    "test:package": "node scripts/package-smoke.mjs",
+    "benchmark:mcp-batch": "npm run build && node scripts/benchmark-mcp-batch.mjs",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/index.ts",
+    "typecheck:test": "tsc --project tsconfig.test.json"
+  },
+  "keywords": [
+    "bash",
+    "powershell",
+    "translate",
+    "translator",
+    "linux",
+    "windows",
+    "mcp",
+    "mcp-server",
+    "ai-agent",
+    "claude-code",
+    "codex",
+    "opencode",
+    "kimi-code",
+    "shell",
+    "gbk",
+    "utf8"
+  ],
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/k423-fishcat/fauxnix-agent.git"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "iconv-lite": "^0.6.3",
+    "postject": "^1.0.0-alpha.6",
+    "yaml": "^2.9.1",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.0",
+    "vitest": "3.2.6"
+  },
+  "private": true
+}

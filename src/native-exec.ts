@@ -1,0 +1,146 @@
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { clipUtf8, resolveNativePref } from './encoding.js';
+import type { ExecResult } from './executor.js';
+
+interface NativeOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  stdoutLimit: number;
+  stderrLimit: number;
+}
+
+// Windows normally searches cwd before PATH. A project-local node.exe must
+// only run when explicitly requested, not when an agent asks for "node".
+function executable(file: string, env: NodeJS.ProcessEnv): string {
+  if (process.platform !== 'win32') return file;
+  const shim = 'exec: .cmd/.bat shims need a shell; use bash or the underlying executable';
+  if (/\.(cmd|bat)$/i.test(file)) throw new Error(shim);
+  if (/[\\/:]/.test(file)) return file;
+  const key = Object.keys(env).find(k => k.toUpperCase() === 'PATH');
+  const names = /\.(exe|com)$/i.test(file) ? [file] : [file + '.exe', file + '.com'];
+  const dirs = (env[key ?? 'PATH'] ?? '').split(';')
+    .map(entry => entry.replace(/^"|"$/g, '')).filter(path.isAbsolute);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+      } catch {
+        // An inaccessible PATH entry must not hide a later executable.
+      }
+    }
+  }
+  if (dirs.some(dir => ['.cmd', '.bat'].some(ext => existsSync(path.join(dir, file + ext))))) throw new Error(shim);
+  throw Object.assign(new Error('exec: executable not found on PATH: ' + file), { code: 'ENOENT' });
+}
+
+// Decode across chunk boundaries. Keep draining after reaching the limit so
+// a verbose child can still exit, but never resume after a clipped character.
+function capture(remaining: number) {
+  const decoder = new TextDecoder(resolveNativePref(), { ignoreBOM: true });
+  let text = '';
+  let truncated = false;
+  function append(value: string) {
+    if (truncated) return;
+    const part = clipUtf8(value, remaining);
+    text += part.text;
+    truncated = part.truncated;
+    remaining -= Buffer.byteLength(part.text);
+  }
+  return {
+    write(chunk: Buffer) {
+      if (!truncated) append(decoder.decode(chunk, { stream: true }));
+    },
+    finish(diagnostic = '') {
+      append(decoder.decode() + diagnostic);
+      return { text, truncated };
+    },
+  };
+}
+
+/** One direct invocation. Never join argv, evaluate shell syntax or retry through cmd.exe. */
+export function execNative(
+  file: string, args: string[], stdin: string | undefined, opts: NativeOptions,
+): Promise<ExecResult> {
+  return new Promise(resolve => {
+    const stdout = capture(opts.stdoutLimit);
+    const stderr = capture(opts.stderrLimit);
+    let child: ChildProcessWithoutNullStreams;
+    let failure: NodeJS.ErrnoException | undefined;
+    let ioError: Error | undefined;
+    let timedOut = false;
+    let cancelled = opts.signal?.aborted ?? false;
+    let timer: NodeJS.Timeout | undefined;
+    function finish(code: number | null) {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', cancel);
+      const missing = failure?.code === 'ENOENT';
+      const out = stdout.finish();
+      const err = stderr.finish(failure?.message ?? ioError?.message);
+      resolve({
+        stdout: out.text, stderr: err.text, timedOut, cancelled,
+        exitCode: cancelled ? 130 : timedOut ? 124 : missing ? 127 : failure ? 126 : ioError ? 1 : code ?? 1,
+        truncated: out.truncated || err.truncated,
+        stdoutTruncated: out.truncated, stderrTruncated: err.truncated,
+        ...(failure && { spawnError: missing ? 'ENOENT' : 'START' }),
+        ...(ioError && { infrastructureError: true }),
+      });
+    }
+    function stop() {
+      // Only this direct invocation owns the tree. Never look up a PID once
+      // its process has exited, even if descendants still hold the pipes.
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        const root = process.env.SystemRoot;
+        if (process.platform === 'win32' && root && /^[a-z]:[\\/]/i.test(root)) {
+          spawnSync(path.join(root, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true, stdio: 'ignore', timeout: 2000,
+          });
+        }
+        // Use the original process handle even if tree termination was unavailable.
+        child.kill('SIGKILL');
+      }
+      // A grandchild may still have copies of the pipe handles.
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+    function cancel() {
+      if (timedOut) return;
+      cancelled = true;
+      stop();
+    }
+    if (cancelled) return finish(null);
+    try {
+      child = spawn(executable(file, opts.env), args, {
+        cwd: opts.cwd, env: opts.env, shell: false, windowsHide: true, stdio: 'pipe',
+      });
+    } catch (error) {
+      failure = error as NodeJS.ErrnoException;
+      return finish(null);
+    }
+    child.once('error', error => { failure = error; });
+    child.once('close', finish);
+    child.stdout.on('data', stdout.write);
+    child.stderr.on('data', stderr.write);
+    function streamFailed(error: Error) {
+      if (!cancelled && !timedOut) ioError ??= error;
+    }
+    child.stdout.on('error', streamFailed);
+    child.stderr.on('error', streamFailed);
+    // Programs may exit without consuming all input (e.g. head).
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') streamFailed(error);
+    });
+    opts.signal?.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => {
+      if (cancelled) return;
+      timedOut = true;
+      stop();
+    }, opts.timeoutMs);
+    child.stdin.end(stdin ?? '', 'utf8');
+  });
+}

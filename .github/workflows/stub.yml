@@ -1,0 +1,114 @@
+# Facade stub build pipeline (RFC #224 Option B GA, #242)
+#
+# Builds native/facade-stub.c for x64 and ARM64 with MSVC, emits SHA256SUMS,
+# attaches the artifacts to the run and (on v* tags) to the GitHub Release,
+# and generates GitHub artifact attestations (build provenance): the fetch
+# script verifies them with `gh attestation verify`, tying authenticity to
+# this repository's workflow identity — no purchased certificate needed.
+#
+# Authenticity chain (decision A on #242):
+#   1. SHA256SUMS — integrity (transport corruption)
+#   2. attestation — provenance (the binary came from THIS repo's CI; a repo
+#      compromise that swaps binaries also breaks the attestation)
+# A maintainer-held code signing certificate (signtool) can still be added on
+# top later; the placeholder stays documented below.
+#   signtool sign /fd SHA256 /tr <timestamp-url> /td SHA256 /n <subject> bash-<arch>.exe
+name: stub
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build x64
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-stub | Out-Null
+          cl /O2 /W4 /DUNICODE /D_UNICODE native\facade-stub.c /Fe:dist-stub\bash-x64.exe /link shell32.lib user32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build ARM64 (cross)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+
+      - name: Compile ARM64
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-stub | Out-Null
+          cl /O2 /W4 /DUNICODE /D_UNICODE native\facade-stub.c /Fe:dist-stub\bash-arm64.exe /link shell32.lib user32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # SIGN: no-op by design — see the header comment.
+      - name: Checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-stub | Out-Null
+          $lines = foreach ($a in 'x64','arm64') {
+            $h = (Get-FileHash "dist-stub\bash-$a.exe" -Algorithm SHA256).Hash.ToLower()
+            "$h  bash-$a.exe"
+          }
+          $lines | Set-Content dist-stub\SHA256SUMS -Encoding ascii
+          Get-Content dist-stub\SHA256SUMS
+
+      - name: Smoke test x64 stub (routing round-trip + argv quoting)
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+          $dir = Join-Path $env:RUNNER_TEMP 'stub-smoke'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item dist-stub\bash-x64.exe "$dir\bash.exe"
+          @{"node" = (Get-Command node).Source; "bundle" = "$PWD\dist\facade-sea.cjs"} |
+            ConvertTo-Json | Set-Content "$dir\fauxnix-launch.json"
+          $out = & "$dir\bash.exe" -c 'echo stub-smoke-ok' | Select-Object -First 1
+          if ($out -ne 'stub-smoke-ok') { Write-Error "stub smoke failed: $out"; exit 1 }
+          # argv quoting round-trip: embedded quotes, backslashes, $vars
+          $q = & "$dir\bash.exe" -c 'echo "a \"b\" c"; X=v; echo "got $X"; echo "trailing\\" | wc -c' 2>&1
+          $qText = ($q -join "`n").Trim()
+          $expect = "a `"b`" c`ngot v`n10"
+          if ($qText -ne $expect) { Write-Error "stub quoting smoke failed:`n$qText`nexpected:`n$expect"; exit 1 }
+
+      # Build provenance: `gh attestation verify <exe> -R 20000419/fauxnix`
+      # confirms these exact binaries were built by this workflow.
+      - uses: actions/attest-build-provenance@v1
+        continue-on-error: true
+        with:
+          subject-path: |
+            dist-stub/bash-x64.exe
+            dist-stub/bash-arm64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: facade-stub
+          path: dist-stub/
+
+      # On v* tags: attach the binaries + SHA256SUMS to the release so
+      # scripts/fetch-stub.mjs can download them without auth.
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${env:GITHUB_REF_NAME}"
+          foreach ($f in 'bash-x64.exe','bash-arm64.exe','SHA256SUMS') {
+            gh release upload $tag "dist-stub\$f" --clobber --repo "$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { Write-Error "upload $f failed"; exit 1 }
+          }

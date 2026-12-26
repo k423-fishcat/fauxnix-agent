@@ -1,0 +1,50 @@
+# Fauxnix Agent
+
+[English](README.md) · [接入与调用示例](docs/examples/README.md) · [命令参考](docs/command-specs.md)
+
+让 AI Agent 在 Windows 上直接写 Bash 风格的命令。遇到 JSON、正则、复杂引号或多行脚本时，把参数和标准输入直接交给程序，不再拼接 PowerShell 命令。
+
+例如，让 Agent 调用 `exec`：
+
+```json
+{
+  "file": "node",
+  "args": ["-"],
+  "stdin": "const value = '$HOME /tmp/x';\nconsole.log(value);"
+}
+```
+
+输出是字面量 `$HOME /tmp/x`。变量不会被展开，路径不会被改写。
+
+## 安装与接入
+
+需要 Windows、Git、Node.js 22.20.0 或更高版本，以及 Windows PowerShell 5.1 或 [PowerShell 7](docs/powershell-7.md)。在 PowerShell 中运行：
+
+```powershell
+git clone https://github.com/k423-fishcat/fauxnix-agent.git
+cd fauxnix-agent
+npm ci
+node dist/index.js check
+node dist/index.js install --codex
+node dist/index.js doctor
+```
+
+重启 Codex 后使用。安装器记录绝对路径，请保留这个目录。若已有同名 MCP 服务，可以[先用独立名称试用](docs/examples/README.md#keep-two-installations)。本分支从 GitHub 源码安装，npm 上的 `fauxnix-cli` 是上游版本。
+
+## 给 Agent 的调用规则
+
+| 场景 | 工具 | 要点 |
+| --- | --- | --- |
+| 查代码、管道、重定向、npm 等批处理入口 | `bash` | 直接写 Bash，不再套一层 Shell |
+| 多个已知步骤 | `bash_batch` | 一次最多 32 步，默认遇错停止 |
+| JSON、正则、带引号的参数、多行脚本 | `exec` | `args` 每项一个原始参数，`stdin` 传 UTF-8 文本 |
+| 只查看翻译结果 | `fauxnix_translate` | 不执行命令 |
+| 查看会话状态 | `fauxnix_session` | 使用 `{"action":"status"}` |
+
+临时跨项目时，传 `"cwd":"D:/work"`。批处理中的 `cd` 影响后续步骤，调用结束后恢复原目录；环境变量和 `$?` 仍然保留。直接调用原生程序时使用 Windows 路径，例如 `D:/my project`。
+
+程序使用当前账户权限运行，请保留客户端的审批机制。详见[安全边界](SECURITY.md)和[兼容性说明](docs/compatibility.md)。
+
+## 来源
+
+基于 [20000419/fauxnix](https://github.com/20000419/fauxnix/tree/2ab1939) 的独立维护版本，保留上游 [MIT 许可与署名](LICENSE)。本分支重点改进 Windows 下 Agent 的传参、批处理、会话管理和代码预览。详见[更新记录](CHANGELOG.md)。
