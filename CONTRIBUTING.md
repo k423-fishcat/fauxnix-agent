@@ -12,6 +12,8 @@ npm test -- --dir test
 
 For a focused change, start with the relevant Vitest files. Rebuild before testing the bundled MCP entry. Run `npm run test:package` when changing packaging, dependencies, launchers or the build scripts. The package check rebuilds `dist`; use a separate checkout if your agent depends on that directory.
 
+The Windows x64 Desktop reference job requires Git Bash and ripgrep (`rg.exe` on PATH). Without ripgrep, Vitest omits the native search test from its count.
+
 ## What to include in a pull request
 
 - A minimal reproducer with the actual command, argv or MCP input, expected output and exit status.

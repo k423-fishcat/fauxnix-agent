@@ -58,6 +58,15 @@ jobs:
             throw "expected Node architecture ${{ matrix.node_arch }}, got $actual"
           }
       - run: npm ci
+      - name: Require ripgrep for the reference test count
+        if: matrix.name == 'windows-x64-desktop' && matrix.node == '22.20.0'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg.exe -ErrorAction SilentlyContinue)) {
+            choco install ripgrep --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          rg.exe --version
       - run: npm run release:check
       - name: Verify fauxnix selected the matrix host
         shell: pwsh

@@ -46,6 +46,7 @@ async function connect(auto = true) {
       PATH: process.env.Path ?? process.env.PATH ?? '',
       FAUXNIX_PS: process.env.FAUXNIX_PS ?? '',
       FAUXNIX_PWSH_PATH: process.env.FAUXNIX_PWSH_PATH ?? '',
+      FAUXNIX_HOST_READY_TIMEOUT_MS: process.env.FAUXNIX_HOST_READY_TIMEOUT_MS ?? '',
       FAUXNIX_MCP_RELOAD: auto ? '1' : '0',
       FX_INHERITED: 'present',
     },
@@ -56,8 +57,9 @@ async function connect(auto = true) {
   await client.connect(transport);
 }
 
+// Allow the 90 s CI host handshake to finish before the SDK times out.
 const call = (name: string, args: Record<string, unknown>) =>
-  client.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+  client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 }) as Promise<CallToolResult>;
 const session = (action = 'status') => call('fauxnix_session', { action });
 async function status() {
   const result = await session();
@@ -71,7 +73,7 @@ afterEach(async () => {
   if (root) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-describe('published MCP engine', { timeout: 60_000 }, () => {
+describe('published MCP engine', { timeout: 210_000 }, () => {
   it('runs argv and UTF-8 stdin literally in a one-call directory without PowerShell', async () => {
     await connect();
     const { tools } = await client.listTools();
@@ -151,7 +153,10 @@ describe('published MCP engine', { timeout: 60_000 }, () => {
     expect(JSON.stringify(direct.content)).not.toContain('missing');
     expect(existsSync(join(root, 'touched'))).toBe(false);
     expect(await status()).toContain('PowerShell: not running');
-    if (process.platform === 'win32') expect((await bash('echo $?')).structuredContent?.stdout).toBe('2\n');
+    if (process.platform === 'win32') {
+      const next = await bash('echo $?');
+      expect(next.structuredContent, JSON.stringify(next.content)).toMatchObject({ exitCode: 0, stdout: '2\n' });
+    }
   });
 
   it.skipIf(process.platform !== 'win32')('scopes cwd across batch steps but keeps exports, unsets and exit status', async () => {

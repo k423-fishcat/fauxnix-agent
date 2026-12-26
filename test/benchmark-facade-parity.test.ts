@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,20 +11,20 @@ import { describe, expect, it } from 'vitest';
 const script = fileURLToPath(new URL('../scripts/benchmark-facade-parity.mjs', import.meta.url));
 
 describe('facade parity benchmark (RFC #224 T6/T7)', () => {
-  it('prints the three channel names and a totals row', () => {
+  it('prints the three channel names and a totals row', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'fauxnix-parity-'));
     try {
       writeFileSync(join(cwd, 'words.txt'), 'one\ntwo\n');
       writeFileSync(join(cwd, 'notes.txt'), 'note\n');
       const env = { ...process.env };
       delete env.FAUXNIX_FACADE_STUB;
-      const result = spawnSync(process.execPath, [script, cwd], {
+      // The benchmark can outlast Vitest's 60 s worker RPC deadline.
+      const result = await promisify(execFile)(process.execPath, [script, cwd], {
         encoding: 'utf8',
         env,
         timeout: 240_000,
         windowsHide: true,
       });
-      expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain('Git Bash + facade');
       expect(result.stdout).toContain('PowerShell');
       expect(result.stdout).toContain('in-process executor');
