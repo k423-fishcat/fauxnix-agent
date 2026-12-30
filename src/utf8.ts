@@ -37,3 +37,64 @@ export function clipUtf8(text: string, limit: number): { text: string; truncated
   }
   return { text: text.slice(0, end), truncated: true };
 }
+
+export interface OutputPreview {
+  head: string;
+  tail?: string;
+}
+
+/** Always preserve the exact structured prefix. A separate, bounded text
+ * preview can show the end of a log, even after an earlier step used the budget. */
+export class OutputCapture {
+  private prefix = '';
+  private clipped = false;
+  private bytes = 0;
+  private end = '';
+  private readonly capacity: number;
+
+  constructor(readonly limit: number, readonly previewBytes = 0) {
+    this.capacity = Math.max(limit, previewBytes);
+  }
+
+  get text(): string {
+    return this.bytes > this.limit ? clipUtf8(this.prefix, this.limit).text : this.prefix;
+  }
+
+  get truncated(): boolean {
+    return this.clipped || this.bytes > this.limit;
+  }
+
+  get remaining(): number {
+    return this.clipped ? 0 : this.capacity - this.bytes;
+  }
+
+  append(data: string): void {
+    if (!data) return;
+    if (this.previewBytes && (this.clipped || Buffer.byteLength(data) > this.remaining)) {
+      this.end = ((this.clipped ? this.end : this.prefix) + data).slice(-this.previewBytes);
+    }
+    if (this.clipped) return;
+    const clipped = clipUtf8(data, this.remaining);
+    this.prefix += clipped.text;
+    this.bytes += Buffer.byteLength(clipped.text);
+    this.clipped = clipped.truncated;
+  }
+
+  truncate(): void {
+    if (!this.clipped && this.previewBytes) this.end = this.prefix.slice(-this.previewBytes);
+    this.clipped = true;
+  }
+
+  get preview(): OutputPreview | undefined {
+    if (!this.truncated && this.bytes <= this.previewBytes) return;
+    if (!this.previewBytes) return;
+    if (!this.clipped && this.bytes <= this.previewBytes) return { head: this.prefix };
+    const head = clipUtf8(this.prefix, Math.ceil(this.previewBytes / 2)).text;
+    // At most one UTF-16 unit per UTF-8 byte was retained. Skip a partial
+    // leading code point rather than emitting a replacement character.
+    const bytes = Buffer.from(this.clipped ? this.end : this.prefix.slice(-this.previewBytes));
+    let start = Math.max(0, bytes.length - (this.previewBytes - Buffer.byteLength(head)));
+    while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+    return { head, tail: bytes.toString('utf8', start) };
+  }
+}

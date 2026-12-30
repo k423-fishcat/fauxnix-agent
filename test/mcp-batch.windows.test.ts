@@ -59,6 +59,9 @@ describe.skipIf(!onWindows)('MCP compiled batch tool', () => {
       const batchTool = tools.tools.find((tool) => tool.name === 'bash_batch');
       expect(batchTool?.description).toContain('one MCP round trip');
       expect(batchTool?.description).toContain('wc -c');
+      expect(batchTool?.inputSchema.properties?.stop_on_error).toMatchObject({
+        default: true, description: expect.stringContaining('independent searches'),
+      });
 
       const result = await client.callTool({
         name: 'bash_batch',
@@ -85,6 +88,35 @@ describe.skipIf(!onWindows)('MCP compiled batch tool', () => {
       expect(structured.steps[3]).toMatchObject({ status: 'failed', exitCode: 1 });
       expect(structured.steps[4].status).toBe('skipped');
       expect(existsSync(join(dir, 'should-not-exist.txt'))).toBe(false);
+
+      const budget = await client.callTool({
+        name: 'bash_batch',
+        arguments: {
+          stdout_limit_bytes: 16, stderr_limit_bytes: 12,
+          steps: [
+            { command: "printf 'HEAD01234567890123456789012345678901234567890123456789TAIL'" },
+            { command: "printf 'NEXT'; printf 'ERROR0123456789END' 1>&2" },
+          ],
+        },
+      });
+      expect(budget.structuredContent).toMatchObject({
+        truncated: true, stopReason: 'completed',
+        steps: [
+          { stdout: 'HEAD012345678901', stdoutTruncated: true },
+          { stdout: '', stdoutTruncated: true, stderr: 'ERROR0123456', stderrTruncated: true },
+        ],
+      });
+      const text = (budget.content as { text: string }[])[0].text;
+      expect(text).toContain('HEAD\n[fauxnix: output truncated: stdout after 4 bytes; last 4 bytes follow]\nTAIL');
+      expect(text).toContain('NEXT\nERR\n[fauxnix: output truncated: stderr after 3 bytes; last 3 bytes follow]\nEND');
+
+      const exact = await client.callTool({
+        name: 'bash_batch', arguments: {
+          stdout_limit_bytes: 8, steps: [{ command: 'printf 1234567' }, { command: 'printf 8' }],
+        },
+      });
+      expect((exact.content as { text: string }[])[0].text).toContain('1234567');
+      expect(exact.structuredContent).toMatchObject({ truncated: false });
 
       const compileFailure = await client.callTool({
         name: 'bash_batch',

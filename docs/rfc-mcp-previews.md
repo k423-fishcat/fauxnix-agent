@@ -19,6 +19,13 @@ For native `rg`, expand plain unquoted path operands like `src/*.ts` and
 words intact. Use [ripgrep filters](https://github.com/BurntSushi/ripgrep/blob/master/GUIDE.md)
 such as `rg -g '*.ts' pattern src` for recursive searches.
 
+For `rg … | head -N` with literal arguments, the host runs ripgrep once and
+replays only the prefix needed by `head`. The limit applies across files,
+not per file as in `rg -m N`. The search still completes so later file errors
+reach stderr. Assignments, redirections, shell functions and more complex
+pipelines retain the normal translation. `FAUXNIX_MCP_PREVIEW=0` also disables
+this optimization.
+
 ## Cold starts
 
 When the Windows .NET Framework compiler is available, build the two host

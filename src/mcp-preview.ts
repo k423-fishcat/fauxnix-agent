@@ -1,7 +1,7 @@
 import { open, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { wordToString, type ShellCommand, type Word } from './ast.js';
-import { literalOfWord, normalizeLiteralPath } from './translator.js';
+import { literalOfWord, normalizeLiteralPath, PURE_TRANSLATION, translateSimple } from './translator.js';
 
 // The execution path still owns exit status, chain semantics, and UTF-8 clipping.
 // A miss always returns to the already translated PowerShell command.
@@ -15,6 +15,46 @@ function literal(word: Word): string | undefined {
 }
 
 type Preview = (cwd: string) => Promise<string | undefined>;
+
+function lineCount(args: (string | undefined)[]): number | undefined {
+  const count = args.length === 2 && args[0] === '-n' ? args[1]
+    : args.length === 1 ? args[0]?.match(/^-(?:n)?(\d+)$/)?.[1]
+    : args.length === 0 ? '10' : undefined;
+  return count && /^[1-9]\d{0,7}$/.test(count) ? Number(count) : undefined;
+}
+
+/** Limit replay of the native spool, not matches per file. rg still runs once to
+ * completion, including diagnostics for files beyond the requested prefix. */
+export function rgHeadBody(commands: ShellCommand[], fallback: string): string {
+  const [search, head] = commands;
+  if (commands.length !== 2 || search.kind !== 'SimpleCommand' || head.kind !== 'SimpleCommand' ||
+      !search.name || literalOfWord(search.name) !== 'rg' || !head.name || literalOfWord(head.name) !== 'head' ||
+      search.assignments.length || head.assignments.length || search.redirects.length || head.redirects.length ||
+      search.args.some(word => literal(word) === undefined)) return fallback;
+  const count = lineCount(head.args.map(literal));
+  if (!count) return fallback;
+
+  // fx-native replays one string per line. As in head's STDIN_INLINES, empty
+  // items contribute no text and a single item has no implicit trailing LF.
+  // Look ahead even for head -1 to distinguish a single match from a prefix.
+  return [
+    'if ($global:fx_fnmap) {',
+    fallback,
+    '} else {',
+    '  function __fx_search {',
+    translateSimple(search, 'first', false, PURE_TRANSLATION, { skipFunctions: true }),
+    '  }',
+    '  $fx_seen = 0',
+    "  $fx_lines = @(__fx_search | Where-Object { $fx_seen++; $_ -ne '' } | Select-Object -First " + Math.max(count, 2) + ')',
+    '  if ($fx_lines.Count) {',
+    count === 1 ? '    [Console]::Out.Write([string]$fx_lines[0])'
+      : '    [Console]::Out.Write([string]::Join([string][char]10, [string[]]$fx_lines))',
+    '    if ($fx_seen -gt 1) { [Console]::Out.Write([char]10) }',
+    '  }',
+    '  $script:fx_exit = 0',
+    '}',
+  ].join('\n');
+}
 
 /** Select from the AST only. Never inspect the filesystem at compile time. */
 export function planPreview(cmd: ShellCommand): Preview | undefined {
@@ -41,12 +81,10 @@ export function planPreview(cmd: ShellCommand): Preview | undefined {
   let start = 0;
   let end: number | undefined;
   if (name === 'head' || name === 'tail') {
-    const count = args.length === 2 && args[0] === '-n' ? args[1]
-      : args.length === 1 ? args[0]?.match(/^-(?:n)?(\d+)$/)?.[1]
-      : args.length === 0 ? '10' : undefined;
-    if (!count || !/^[1-9]\d{0,7}$/.test(count)) return;
-    if (name === 'head') end = Number(count);
-    else start = -Number(count);
+    const count = lineCount(args);
+    if (!count) return;
+    if (name === 'head') end = count;
+    else start = -count;
   } else if (name === 'sed') {
     if (args.length !== 2 || args[0] !== '-n') return;
     const range = args[1]?.match(/^([1-9]\d{0,7})(?:,([1-9]\d{0,7}))?p$/);

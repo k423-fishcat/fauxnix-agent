@@ -1,7 +1,8 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { clipUtf8, resolveNativePref } from './encoding.js';
+import { resolveNativePref } from './encoding.js';
+import { OutputCapture } from './utf8.js';
 import type { ExecResult } from './executor.js';
 
 interface NativeOptions {
@@ -11,6 +12,7 @@ interface NativeOptions {
   signal?: AbortSignal;
   stdoutLimit: number;
   stderrLimit: number;
+  previewBytes?: number;
 }
 
 // Windows normally searches cwd before PATH. A project-local node.exe must
@@ -40,24 +42,16 @@ function executable(file: string, env: NodeJS.ProcessEnv): string {
 
 // Decode across chunk boundaries. Keep draining after reaching the limit so
 // a verbose child can still exit, but never resume after a clipped character.
-function capture(remaining: number) {
+function capture(limit: number, previewBytes = 0) {
   const decoder = new TextDecoder(resolveNativePref(), { ignoreBOM: true });
-  let text = '';
-  let truncated = false;
-  function append(value: string) {
-    if (truncated) return;
-    const part = clipUtf8(value, remaining);
-    text += part.text;
-    truncated = part.truncated;
-    remaining -= Buffer.byteLength(part.text);
-  }
+  const stream = new OutputCapture(limit, Math.min(previewBytes, limit));
   return {
     write(chunk: Buffer) {
-      if (!truncated) append(decoder.decode(chunk, { stream: true }));
+      if (!stream.truncated || stream.previewBytes) stream.append(decoder.decode(chunk, { stream: true }));
     },
     finish(diagnostic = '') {
-      append(decoder.decode() + diagnostic);
-      return { text, truncated };
+      stream.append(decoder.decode() + diagnostic);
+      return stream;
     },
   };
 }
@@ -67,8 +61,8 @@ export function execNative(
   file: string, args: string[], stdin: string | undefined, opts: NativeOptions,
 ): Promise<ExecResult> {
   return new Promise(resolve => {
-    const stdout = capture(opts.stdoutLimit);
-    const stderr = capture(opts.stderrLimit);
+    const stdout = capture(opts.stdoutLimit, opts.previewBytes);
+    const stderr = capture(opts.stderrLimit, opts.previewBytes);
     let child: ChildProcessWithoutNullStreams;
     let failure: NodeJS.ErrnoException | undefined;
     let ioError: Error | undefined;
@@ -86,6 +80,7 @@ export function execNative(
         exitCode: cancelled ? 130 : timedOut ? 124 : missing ? 127 : failure ? 126 : ioError ? 1 : code ?? 1,
         truncated: out.truncated || err.truncated,
         stdoutTruncated: out.truncated, stderrTruncated: err.truncated,
+        stdoutPreview: out.preview, stderrPreview: err.preview,
         ...(failure && { spawnError: missing ? 'ENOENT' : 'START' }),
         ...(ioError && { infrastructureError: true }),
       });

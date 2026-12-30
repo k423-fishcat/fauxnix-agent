@@ -17,6 +17,7 @@ import path from 'node:path';
 import { Redirect } from './ast.js';
 import { SegmentPlan, normalizeLiteralPath, wrapScript } from './translator.js';
 import { clipUtf8, decodeOutput, resolveNativePref } from './encoding.js';
+import { OutputCapture, type OutputPreview } from './utf8.js';
 import { normalizeStderr } from './errors.js';
 import { execNative } from './native-exec.js';
 import {
@@ -38,6 +39,9 @@ export interface ExecResult {
   stdoutTruncated?: boolean;
   /** True when caller-visible stderr crossed its byte budget. */
   stderrTruncated?: boolean;
+  /** For MCP text only; never mixed into raw stdout/stderr or redirected files. */
+  stdoutPreview?: OutputPreview;
+  stderrPreview?: OutputPreview;
   infrastructureError?: boolean;
   spawnError?: 'ENOENT' | 'START';
 }
@@ -51,6 +55,8 @@ export interface ExecOptions {
   signal?: AbortSignal;
   stdoutLimit?: number;
   stderrLimit?: number;
+  /** Retain bounded first/last excerpts for the MCP text view. */
+  previewBytes?: number;
 }
 
 export type BatchStopReason =
@@ -692,6 +698,7 @@ export class FauxnixSession {
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         stdoutLimit: validateOutputLimit('stdoutLimit', opts.stdoutLimit ?? DEFAULT_STDOUT_LIMIT),
         stderrLimit: validateOutputLimit('stderrLimit', opts.stderrLimit ?? DEFAULT_STDERR_LIMIT),
+        previewBytes: opts.previewBytes,
       });
       this.prevExit = result.exitCode;
       return result;
@@ -723,6 +730,10 @@ export class FauxnixSession {
         opts.stderrLimit ?? DEFAULT_STDERR_LIMIT,
       );
       const results: ExecResult[] = [];
+      const shares = opts.previewBytes && planGroups.length ? {
+        stdout: Math.floor(Math.min(opts.previewBytes, stdoutRemaining) / planGroups.length),
+        stderr: Math.floor(Math.min(opts.previewBytes, stderrRemaining) / planGroups.length),
+      } : undefined;
       let stopReason: BatchStopReason = 'completed';
 
       for (const plans of planGroups) {
@@ -739,6 +750,7 @@ export class FauxnixSession {
             },
             () => this.syncFromDisk(),
             () => this.ensureHost(),
+            shares,
           );
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -791,6 +803,7 @@ async function runPlans(
   opts: ExecOptions,
   afterSegment: () => void,
   ensureHost: () => PowerShellHost,
+  shares?: { stdout: number; stderr: number },
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
@@ -804,54 +817,31 @@ async function runPlans(
   );
   const timeoutMessage =
     '\nbash: command timed out after ' + Math.round(timeoutMs / 1000) + 's';
-  let stdout = '';
-  let stderr = '';
-  let stdoutBytes = 0;
-  let stderrBytes = 0;
-  let stdoutClosed = false;
-  let stderrClosed = false;
+  const out = new OutputCapture(stdoutLimit, shares?.stdout ?? Math.min(opts.previewBytes ?? 0, stdoutLimit));
+  const err = new OutputCapture(stderrLimit, shares?.stderr ?? Math.min(opts.previewBytes ?? 0, stderrLimit));
   let exitCode = 0;
   let timedOut = false;
   let cancelled = false;
   let truncated = false;
   let spawnError: ExecResult['spawnError'];
   let infrastructureError = false;
-  const appendCaller = (fd: 1 | 2, data: string): void => {
-    if (!data) return;
-    if (fd === 1 ? stdoutClosed : stderrClosed) return;
-    const used = fd === 1 ? stdoutBytes : stderrBytes;
-    const limit = fd === 1 ? stdoutLimit : stderrLimit;
-    const clipped = clipUtf8(data, Math.max(0, limit - used));
-    if (fd === 1) {
-      stdout += clipped.text;
-      stdoutBytes += Buffer.byteLength(clipped.text, 'utf8');
-    } else {
-      stderr += clipped.text;
-      stderrBytes += Buffer.byteLength(clipped.text, 'utf8');
-    }
-    if (clipped.truncated) {
-      if (fd === 1) stdoutClosed = true;
-      else stderrClosed = true;
-      truncated = true;
-    }
-  };
-  const remainingFor = (dest: FdDest): number => {
-    if (dest.kind !== 'caller') return 0;
-    if (dest.fd === 1 ? stdoutClosed : stderrClosed) return 0;
-    const limit = dest.fd === 1 ? stdoutLimit : stderrLimit;
-    const used = dest.fd === 1 ? stdoutBytes : stderrBytes;
-    return Math.max(0, limit - used);
-  };
+  const stream = (fd: 1 | 2) => fd === 1 ? out : err;
+  const appendCaller = (fd: 1 | 2, data: string) => stream(fd).append(data);
   const closeCallerDest = (dest: FdDest): void => {
-    if (dest.kind !== 'caller') return;
-    if (dest.fd === 1) stdoutClosed = true;
-    else stderrClosed = true;
+    if (dest.kind === 'caller') stream(dest.fd).truncate();
   };
   const hostStream = (dest: FdDest): { mode: HostStreamMode; limit: number } => {
     if (dest.kind === 'file') return { mode: 'spool', limit: 0 };
     if (dest.kind === 'nul') return { mode: 'discard', limit: 0 };
-    if (dest.fd === 1 ? stdoutClosed : stderrClosed) return { mode: 'discard', limit: 0 };
-    return { mode: 'capture', limit: rawHostCaptureLimit(remainingFor(dest)) };
+    const output = stream(dest.fd);
+    if (output.previewBytes) {
+      // Each half must cover the remaining raw prefix or the preview suffix,
+      // even if UTF-8 boundaries cost a few bytes on either side of the gap.
+      const half = Math.max(output.remaining, output.previewBytes);
+      return { mode: 'head_tail', limit: Math.min(MAX_HOST_CAPTURE_LIMIT, 2 * half + 16) };
+    }
+    if (output.truncated) return { mode: 'discard', limit: 0 };
+    return { mode: 'capture', limit: rawHostCaptureLimit(output.remaining) };
   };
   // bash list semantics: `a && b ; c` runs c regardless of a; `a && b && c`
   // skips b AND c when a fails. chainOk models the value of the current
@@ -1150,14 +1140,16 @@ async function runPlans(
   }
 
   return {
-    stdout,
-    stderr,
+    stdout: out.text,
+    stderr: err.text,
     exitCode,
     timedOut,
     cancelled,
-    truncated,
-    stdoutTruncated: stdoutClosed,
-    stderrTruncated: stderrClosed,
+    truncated: truncated || out.truncated || err.truncated,
+    stdoutTruncated: out.truncated,
+    stderrTruncated: err.truncated,
+    stdoutPreview: out.preview,
+    stderrPreview: err.preview,
     infrastructureError,
     spawnError,
   };

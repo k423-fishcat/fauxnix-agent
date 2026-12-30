@@ -16,6 +16,9 @@ const EXEC_TOOL_NAME = TOOL_NAME === 'exec' ? 'fauxnix_exec' : 'exec';
 // worst-case JSON escaping below the official stdio client's 10 MiB limit.
 const MCP_STDOUT_LIMIT = 262_144;
 const MCP_STDERR_LIMIT = 65_536;
+// Keep the last lines visible before the client clips a long text response.
+// The machine-readable streams retain their original limits.
+const MCP_TEXT_LIMIT = 16_384;
 
 export function mcpIdleMs(raw: string | undefined): number {
   const ms = Number(raw);
@@ -44,22 +47,20 @@ const SESSION_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
-const TOOL_DESCRIPTION = `Write Bash directly on Windows. Do not wrap in bash -c or pwsh -Command. Use D:/work paths, especially for quoted native arguments; cd also accepts /d/work. Pipes, redirects, &&/||, $(...), loops and heredocs work; use <<'EOF' for literal multiline text.
-Prefer ${EXEC_TOOL_NAME} for exact native arguments or stdin, ${BATCH_TOOL_NAME} for known sequences. cd, exports, unset, $?, positionals and functions persist. Use cwd for one call instead of cd.
-Preview with head -40 file or sed -n '20,60p' file. Search recursively with rg -n -g '*.ts' pattern src. Use wc -c for exact bytes. Check structuredContent for exitCode, timedOut, cancelled and truncated (256 KiB stdout, 64 KiB stderr).`;
+const TOOL_DESCRIPTION = `Run Bash syntax on Windows without bash -c or pwsh -Command. Shell state persists. Use ${EXEC_TOOL_NAME} for literal argv/stdin, ${BATCH_TOOL_NAME} for planned steps. Use D:/work for quoted paths, <<'EOF' for literal heredocs and wc -c for exact bytes. Check structuredContent.exitCode and truncated.`;
 
-const BATCH_TOOL_DESCRIPTION = `Run up to 32 planned Bash commands in one MCP round trip. All steps compile before execution, then run serially in the same session. cwd applies once; cd affects later steps. Use inline sed -e, not sed -f. Stops on nonzero by default. Timeout and output budgets cover the whole batch. Use wc -c for exact bytes; use separate ${TOOL_NAME} calls if later steps depend on interpreting earlier output.`;
+const BATCH_TOOL_DESCRIPTION = 'Run up to 32 planned Bash steps in one MCP round trip. Compile all first, then run in order. cwd applies once; cd affects later steps. Time and output limits are shared. Use sed -e, not sed -f; wc -c for exact bytes.';
 
-const EXEC_TOOL_DESCRIPTION = `Run one native executable directly, without a shell. Pass each argument as a separate string, with no shell quoting or path conversion. Use for JSON, regexes, scripts and literal stdin. Example: file=node, args=["-"], stdin="console.log('$HOME')". Inherits session cwd and environment, updates $?. Use ${TOOL_NAME} for pipes, redirects, builtins and .cmd/.bat shims. Same output limits and result as ${TOOL_NAME}.`;
+const EXEC_TOOL_DESCRIPTION = `Pass literal arguments (JSON, regex) or stdin to a native program. No shell or path conversion. Inherits cwd and environment, sets $?. Use ${TOOL_NAME} for pipes, redirects, builtins and .cmd/.bat.`;
 
 const callCwd = z.string().min(1).optional().describe(
-  'Starting directory for this call only (D:/work, /d/work or relative to session cwd). Restores directory history, not exports or $?.',
+  'This call only (D:/work, /d/work or relative). Exports and $? persist.',
 );
 const singleOptions = {
   cwd: callCwd,
   stdout_limit_bytes: z.number().int().min(0).max(MCP_STDOUT_LIMIT).optional(),
   stderr_limit_bytes: z.number().int().min(0).max(MCP_STDERR_LIMIT).optional(),
-  timeout_ms: z.number().int().min(1000).max(600_000).optional().describe('Timeout in milliseconds (default 120000)'),
+  timeout_ms: z.number().int().min(1000).max(600_000).optional().describe('Default: 120000'),
 };
 
 async function singleCommand(
@@ -70,7 +71,7 @@ async function singleCommand(
 ) {
   try {
     const result = await run({
-      callCwd: input.cwd, timeoutMs: input.timeout_ms, signal,
+      callCwd: input.cwd, timeoutMs: input.timeout_ms, signal, previewBytes: MCP_TEXT_LIMIT,
       stdoutLimit: input.stdout_limit_bytes ?? MCP_STDOUT_LIMIT,
       stderrLimit: input.stderr_limit_bytes ?? MCP_STDERR_LIMIT,
     });
@@ -79,7 +80,7 @@ async function singleCommand(
     const message = error instanceof Error ? error.message : String(error);
     const clipped = clipUtf8(message, input.stderr_limit_bytes ?? MCP_STDERR_LIMIT);
     return bashToolResult({
-      stdout: '', stderr: clipped.text,
+      stdout: '', stderr: clipped.text, stderrTruncated: clipped.truncated,
       exitCode: 2, timedOut: false, cancelled: false, truncated: clipped.truncated,
     }, sessionId, true);
   }
@@ -94,6 +95,18 @@ function batchStepStatus(
   return r.exitCode === 0 ? 'completed' : 'failed';
 }
 
+function outputInfo(r: ExecResult) {
+  const globError = r.stderr.includes('(os error 123)') && r.stderr.split('\n').some(line =>
+    /^rg(?:\.exe)?: /i.test(line) && /[*?]/.test(line) && line.includes('(os error 123)'));
+  return {
+    ...(r.stdoutTruncated && { stdoutTruncated: true }),
+    ...(r.stderrTruncated && { stderrTruncated: true }),
+    ...(globError && {
+      hint: "Check unmatched paths. For recursive filtering use rg -g '*.ts' pattern src; add --max-depth 1 for this directory only.",
+    }),
+  };
+}
+
 export function batchToolResult(
   inputs: BatchStepInput[],
   batch: BatchExecResult,
@@ -102,6 +115,12 @@ export function batchToolResult(
   const steps = inputs.map((input, index) => {
     const result = batch.results[index];
     if (!result) return { index, ...(input.id ? { id: input.id } : {}), status: 'skipped' as const };
+    const info = outputInfo(result);
+    if (batch.stopReason === 'command_failed' && index === batch.results.length - 1 &&
+        index + 1 < inputs.length && result.exitCode === 1 && !result.stdout && !result.stderr &&
+        !result.truncated && /^\s*rg(?:\.exe)?\s/i.test(input.command)) {
+      info.hint = 'rg exited 1 (usually no matches). For independent searches use stop_on_error:false.';
+    }
     return {
       index,
       ...(input.id ? { id: input.id } : {}),
@@ -112,14 +131,21 @@ export function batchToolResult(
       timedOut: result.timedOut,
       cancelled: result.cancelled,
       truncated: result.truncated,
+      ...info,
     };
   });
+  // Rebalance only the stream whose shared budget ran out, and only in text.
+  const showOut = batch.results.some(r => r.stdoutTruncated) ||
+    batch.results.reduce((n, r) => n + Buffer.byteLength(r.stdout), 0) > MCP_TEXT_LIMIT;
+  const showErr = batch.results.some(r => r.stderrTruncated) ||
+    batch.results.reduce((n, r) => n + Buffer.byteLength(r.stderr), 0) > MCP_TEXT_LIMIT;
   const text = steps
     .map((step, index) => {
       const label = '[' + String(index + 1) + '/' + String(steps.length) + (step.id ? ' ' + step.id : '') + ']';
       if (step.status === 'skipped') return label + ' skipped';
       const result = batch.results[index];
-      return label + ' ' + step.status + ' (exit ' + String(result.exitCode) + ')\n' + formatBashText(result);
+      return label + ' ' + step.status + ' (exit ' + String(result.exitCode) + ')\n' +
+        formatBashText(result, showOut, showErr) + (step.hint ? '\n' + step.hint : '');
     })
     .join('\n');
   const structuredContent = {
@@ -175,12 +201,25 @@ export function batchCompileErrorResult(
 }
 
 export function formatBashText(
-  r: Pick<ExecResult, 'stdout' | 'stderr' | 'exitCode' | 'timedOut' | 'cancelled'> & { truncated?: boolean },
+  r: Omit<ExecResult, 'truncated'> & { truncated?: boolean },
+  showOut = true,
+  showErr = true,
 ): string {
   const parts: string[] = [];
-  if (r.stdout.length) parts.push(r.stdout.replace(/\n$/, ''));
-  if (r.stderr.length) parts.push(r.stderr.replace(/\n$/, ''));
-  if (r.truncated) parts.push('[fauxnix: output truncated]');
+  function stream(name: 'stdout' | 'stderr', preview: ExecResult['stdoutPreview'], clipped?: boolean) {
+    const head = preview?.head ?? r[name];
+    if (head) parts.push(head.replace(/\n$/, ''));
+    if (preview ? preview.tail !== undefined : clipped) {
+      const tail = preview?.tail ?? '';
+      const reason = clipped ? 'output truncated' : 'preview (full stream in structuredContent)';
+      parts.push('[fauxnix: ' + reason + ': ' + name + ' after ' + Buffer.byteLength(head) + ' bytes' +
+        (tail ? '; last ' + Buffer.byteLength(tail) + ' bytes follow' : '') + ']');
+      if (tail) parts.push(tail.replace(/\n$/, ''));
+    }
+  }
+  stream('stdout', showOut ? r.stdoutPreview : undefined, r.stdoutTruncated);
+  stream('stderr', showErr ? r.stderrPreview : undefined, r.stderrTruncated);
+  if (r.truncated && !r.stdoutTruncated && !r.stderrTruncated) parts.push('[fauxnix: output truncated]');
   if (r.cancelled) parts.push('Cancelled');
   else if (r.timedOut) parts.push('Exit code: 124');
   else if (r.exitCode !== 0) parts.push('Exit code: ' + r.exitCode);
@@ -197,9 +236,11 @@ export function bashToolResult(r: ExecResult, sessionId: string, infra: boolean)
     cancelled: r.cancelled,
     truncated: r.truncated,
     sessionId,
+    ...outputInfo(r),
   };
   return {
-    content: [{ type: 'text' as const, text: formatBashText(r) }],
+    content: [{ type: 'text' as const, text: formatBashText(r) +
+      (structuredContent.hint ? '\n' + structuredContent.hint : '') }],
     structuredContent,
     ...(infra ? { isError: true as const } : {}),
   };
@@ -300,7 +341,7 @@ export async function startMcpServer(): Promise<void> {
       TOOL_NAME,
       TOOL_DESCRIPTION,
       {
-        command: z.string().describe('The bash-style command line to run'),
+        command: z.string(),
         ...singleOptions,
       },
       EXEC_ANNOTATIONS,
@@ -312,9 +353,9 @@ export async function startMcpServer(): Promise<void> {
       EXEC_TOOL_NAME,
       EXEC_TOOL_DESCRIPTION,
       {
-        file: z.string().min(1).describe('Executable name on PATH or native path, e.g. git, node, D:/bin/tool.exe'),
-        args: z.array(z.string()).optional().describe('Literal argv, excluding the executable. No added quotes.'),
-        stdin: z.string().optional().describe('UTF-8 text, then EOF. No newline added. Omit for immediate EOF.'),
+        file: z.string().min(1).describe('Name on PATH or native path.'),
+        args: z.array(z.string()).optional().describe('One string per argument, no shell quoting.'),
+        stdin: z.string().optional().describe('UTF-8, no added newline. Omit for immediate EOF.'),
         ...singleOptions,
       },
       EXEC_ANNOTATIONS,
@@ -330,39 +371,16 @@ export async function startMcpServer(): Promise<void> {
         steps: z
           .array(
             z.object({
-              id: z.string().min(1).max(64).optional().describe('Optional short step label'),
-              command: z.string().min(1).max(16384).describe('Bash-style command for this step'),
+              id: z.string().min(1).max(64).optional(),
+              command: z.string().min(1).max(16384),
             }),
           )
           .min(1)
-          .max(32)
-          .describe('Ordered workflow steps; all are compiled before execution begins'),
-        stop_on_error: z
-          .boolean()
-          .optional()
-          .default(true)
-          .describe('Stop after the first nonzero exit (default true)'),
-        timeout_ms: z
-          .number()
-          .int()
-          .min(1000)
-          .max(600_000)
-          .optional()
-          .describe('Total timeout for the complete batch (default 120000)'),
-        stdout_limit_bytes: z
-          .number()
-          .int()
-          .min(0)
-          .max(MCP_STDOUT_LIMIT)
-          .optional()
-          .describe('Total stdout budget shared by every step (default 262144)'),
-        stderr_limit_bytes: z
-          .number()
-          .int()
-          .min(0)
-          .max(MCP_STDERR_LIMIT)
-          .optional()
-          .describe('Total stderr budget shared by every step (default 65536)'),
+          .max(32),
+        stop_on_error: z.boolean().optional().default(true).describe('Default true. Use false for independent searches (rg exits 1 on no match).'),
+        timeout_ms: z.number().int().min(1000).max(600_000).optional().describe('Default: 120000'),
+        stdout_limit_bytes: z.number().int().min(0).max(MCP_STDOUT_LIMIT).optional(),
+        stderr_limit_bytes: z.number().int().min(0).max(MCP_STDERR_LIMIT).optional(),
       },
       EXEC_ANNOTATIONS,
       (
@@ -373,6 +391,7 @@ export async function startMcpServer(): Promise<void> {
           const compiled = engine.compileBatchSteps(steps);
           const result = await session.runBatch(compiled, {
             callCwd: cwd,
+            previewBytes: MCP_TEXT_LIMIT,
             stopOnError: stop_on_error,
             timeoutMs: timeout_ms,
             stdoutLimit: stdout_limit_bytes ?? MCP_STDOUT_LIMIT,
@@ -412,15 +431,15 @@ export async function startMcpServer(): Promise<void> {
 
     server.tool(
       'fauxnix_translate',
-      'Translate a bash-style command into the equivalent PowerShell script WITHOUT executing it. Useful for learning/debugging what fauxnix does under the hood.',
-      { command: z.string().describe('The bash-style command line to translate (never executed)') },
+      'Preview the PowerShell translation of Bash without running it.',
+      { command: z.string() },
       TRANSLATE_ANNOTATIONS,
       ({ command }) => runtime.use(({ engine }) => engine.translateToolResult(command)),
     );
 
     server.tool(
       'fauxnix_session',
-      'Show session/build status, release an idle PowerShell worker, reload the installed engine, or reset (clear shell state). Release and reload preserve session state.',
+      'Show status (default), release the idle worker or reload the engine. Only reset clears shell state.',
       { action: z.enum(['status', 'release', 'reload', 'reset']).default('status') },
       SESSION_ANNOTATIONS,
       async ({ action }) => {

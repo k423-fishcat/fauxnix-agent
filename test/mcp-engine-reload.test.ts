@@ -253,6 +253,24 @@ describe('published MCP engine', { timeout: 210_000 }, () => {
         const found = await bash("rg " + options + " -l -F '/a/b' *.ts");
         expect(found.structuredContent).toMatchObject({ exitCode: 0, stdout: 'paths.ts\n' });
       }
+
+      // A command-local assignment forces the generic pipeline for comparison.
+      for (const command of [
+        'rg -n --sort path needle one.ts two.ts | head -1',
+        'rg needle one.ts | head -n 2',
+        'rg missing one.ts | head -1 && echo $?',
+        'rg -n --sort path needle one.ts two.ts other.txt absent.ts | head -1',
+      ]) {
+        const quick = await bash(command);
+        const normal = await bash('FX_CHECK=1 ' + command);
+        expect(quick.structuredContent).toMatchObject({ exitCode: 0 });
+        if (command.includes('absent.ts')) expect(quick.structuredContent?.stderr).toContain('absent.ts');
+        expect(quick.structuredContent).toEqual(normal.structuredContent);
+      }
+      const clipped = await call('bash', {
+        command: 'rg -n --sort path needle one.ts two.ts | head -1', stdout_limit_bytes: 3,
+      });
+      expect(clipped.structuredContent).toMatchObject({ stdout: 'one', exitCode: 0, truncated: true });
     });
 
   it('keeps the last working engine on failure and retries the next build on demand', async () => {

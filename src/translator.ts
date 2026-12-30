@@ -2096,23 +2096,53 @@ function nonLastFdRedirectMessage(op: Redirect['op']): string | null {
   if (op === '2>' || op === '2>>') {
     return NONLAST_STDERR_FILE_REDIRECT_MSG.replaceAll('{op}', op);
   }
-  if (op === '2>&1') {
-    return 'fauxnix: 2>&1 on a non-last pipeline stage is not supported yet; spool the merged output first (cmd >out 2>&1; cat out | next) or wait for per-stage fds (#157)';
-  }
   if (op === '1>&2') {
     return 'fauxnix: 1>&2 on a non-last pipeline stage is not supported yet; run the stage separately (cmd 1>&2; next </dev/null) or wait for per-stage fds (#157)';
   }
   return null;
 }
 
-function rejectNonLastFdRedirects(commands: ShellCommand[]): void {
-  if (commands.length < 2) return;
-  for (let i = 0; i < commands.length - 1; i++) {
-    for (const redirect of commands[i].redirects) {
-      const message = nonLastFdRedirectMessage(redirect.op);
+function pipelineStderr(command: ShellCommand): 'merge' | 'discard' | undefined {
+  let mode: 'merge' | 'discard' | undefined;
+  for (const { op, target } of command.redirects) {
+    if (op === '2>&1') mode = 'merge';
+    else if (op === '2>' && target === '/dev/null') mode = 'discard';
+    else {
+      // Node opens input files before this stage runs, so it cannot route
+      // their setup diagnostics through the stage's own output.
+      if (mode && op === '<') {
+        throw new FauxnixParseError('fauxnix: put < file before the stderr redirect on a non-last pipeline stage');
+      }
+      const message = nonLastFdRedirectMessage(op);
       if (message) throw new FauxnixParseError(message);
     }
   }
+  return mode;
+}
+
+/** Collect terminal writes and line objects as one payload for the next stage. */
+function withPipelineStderr(body: string, mode: 'merge' | 'discard'): string {
+  return [
+    '$fx_pipeOut = [Console]::Out',
+    '$fx_pipeErr = [Console]::Error',
+    '$fx_pipeSub = $script:fx_csub',
+    '$fx_pipeText = New-Object IO.StringWriter',
+    '$fx_pipeText.NewLine = [string][char]10',
+    '$fx_mergeStderr = ' + (mode === 'merge' ? '$true' : '$false'),
+    'try {',
+    '  $script:fx_csub = $false',
+    '  [Console]::SetOut($fx_pipeText)',
+    '  [Console]::SetError(' + (mode === 'merge' ? '$fx_pipeText' : '[IO.TextWriter]::Null') + ')',
+    '  $input | & {',
+    indentBlock(body),
+    '  } | ForEach-Object { $fx_pipeText.WriteLine([string]$_) }',
+    '} finally {',
+    '  [Console]::SetOut($fx_pipeOut)',
+    '  [Console]::SetError($fx_pipeErr)',
+    '  $script:fx_csub = $fx_pipeSub',
+    '}',
+    'if ($fx_pipeText.GetStringBuilder().Length) { $fx_pipeText.ToString() }',
+  ].join('\n');
 }
 
 /** Loop-control translation depth: >0 while translating for/while bodies. */
@@ -2361,10 +2391,7 @@ export function translatePipelineBody(p: {
   if (translation.mode === 'pure') {
     for (const command of p.commands) assertPureShellCommand(command);
   }
-  // Last-stage output fds are applied by Node. On an earlier stage they would
-  // be prepared but not owned by that stage, so output would still reach the
-  // wrong destination. Fail loud until routed in-stage fds land (#157).
-  rejectNonLastFdRedirects(p.commands);
+  const pipeStderr = p.commands.slice(0, -1).map(pipelineStderr);
   // Every pipeline stage needs its own status slot. Handlers deliberately use
   // `$script:fx_exit` because their helper functions run in child scopes; in a
   // pipeline that shared flag lets an earlier failure leak into a successful
@@ -2408,11 +2435,16 @@ export function translatePipelineBody(p: {
   for (let i = 0; i < bodies.length; i++) {
     const name = '__fx_s' + stageSeq++;
     names.push(name);
-    const isolatedBody = bodies[i].split('$script:fx_exit').join(statusVar + '[' + i + ']');
-    const indented = isolatedBody
-      .split('\n')
-      .map((l) => (l ? '  ' + l : l))
-      .join('\n');
+    const slot = statusVar + '[' + i + ']';
+    let isolatedBody = bodies[i].split('$script:fx_exit').join(slot);
+    if (i === bodies.length - 1 && bodies[i].includes('fx-native ')) {
+      // fx-native lives outside the generated stage: its exit code still
+      // lands in the script slot. Discard any upstream failure first.
+      isolatedBody = '$script:fx_exit = 0\n' + isolatedBody +
+        '\nif ($script:fx_exit -ne 0) { ' + slot + ' = $script:fx_exit }';
+    }
+    const stderr = pipeStderr[i];
+    const indented = indentBlock(stderr ? withPipelineStderr(isolatedBody, stderr) : isolatedBody);
     defs.push('function ' + name + ' {\n' + indented + '\n}');
   }
   const pipelineName = '__fx_p' + pipelineId;
@@ -2469,7 +2501,7 @@ export interface SegmentPlan {
   script: string;
   /** Pipeline body before wrapScript — executor host mode re-wraps this. */
   body: string;
-  /** Every stage's redirects, in source order — executor prep (open/fail). */
+  /** Redirects needing executor prep, in source order (excluding stage-local stderr). */
   redirects: Redirect[];
   /** Last-stage redirects — captured stdout/stderr apply / >/dev/null. */
   outputRedirects: Redirect[];
@@ -2573,7 +2605,10 @@ export function translateCommandList(
   function translateSegment(seg: CommandList['segments'][number]): SegmentPlan {
     const cmds = seg.pipeline.commands;
     const redirects: Redirect[] = [];
-    for (const c of cmds) redirects.push(...c.redirects);
+    for (const [i, c] of cmds.entries()) {
+      // A previous stage's stderr must never redirect a later setup error.
+      redirects.push(...(i === cmds.length - 1 ? c.redirects : c.redirects.filter(r => r.op === '<' || r.op === '<<')));
+    }
     const outputRedirects = cmds.length ? cmds[cmds.length - 1].redirects.slice() : [];
     const stdinRedirects = cmds.length
       ? cmds[0].redirects.filter((r) => r.op === '<')
@@ -3373,7 +3408,25 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       'using System.IO;',
       'using System.Text;',
       'using System.Threading.Tasks;',
+      'using System.Runtime.InteropServices;',
       'public static class FauxnixTextPump {',
+      // Give the child a single inheritable handle for 1 and 2. Draining two
+      // separate pipes and joining them later would reorder interleaved writes.
+      // The host serializes launches; restore its handles before pumping stdin.
+      '  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);',
+      '  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetStdHandle(int id, IntPtr value);',
+      '  public static void StartMerged(System.Diagnostics.Process p, string path) {',
+      '    using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read | FileShare.Inheritable)) {',
+      '      IntPtr stdout = GetStdHandle(-11), stderr = GetStdHandle(-12), h = file.SafeFileHandle.DangerousGetHandle();',
+      '      try {',
+      '        if (!SetStdHandle(-11, h) || !SetStdHandle(-12, h)) throw new System.ComponentModel.Win32Exception();',
+      '        p.Start();',
+      '      } finally {',
+      '        SetStdHandle(-11, stdout);',
+      '        SetStdHandle(-12, stderr);',
+      '      }',
+      '    }',
+      '  }',
       '  public static async Task CopyAsync(TextReader reader, TextWriter writer) {',
       '    var buffer = new char[4096];',
       '    int read;',
@@ -3447,22 +3500,22 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       // A nested CLI must not inherit this shell's $0 or checkpoint paths.
       "  foreach ($fx_key in @('FAUXNIX_ARG0','FAUXNIX_CWD_FILE','FAUXNIX_ENV_FILE','FAUXNIX_STDIN_FILE','FAUXNIX_NATIVE_SPOOL_DIR','FAUXNIX_PREV_EXIT','FAUXNIX_CWD')) { [void]$psi.EnvironmentVariables.Remove($fx_key) }",
       '  $psi.RedirectStandardInput = $true',
-      '  $psi.RedirectStandardOutput = $true',
-      '  $psi.RedirectStandardError = $true',
+      '  $fx_merge = $term -and $fx_mergeStderr',
+      '  $psi.RedirectStandardOutput = -not $fx_merge',
+      '  $psi.RedirectStandardError = -not $fx_merge',
       '  $psi.CreateNoWindow = $true',
       '  $psi.WorkingDirectory = [Environment]::CurrentDirectory',
       // Drain both child pipes concurrently into disk-backed spools before
       // replaying them. This prevents either 64KB OS pipe from blocking the
       // child and avoids retaining the complete output in a .NET string.
       "  if ($env:FAUXNIX_NATIVE_ENCODING -eq 'ansi') { $enc = [System.Text.Encoding]::GetEncoding(936) } else { $enc = New-Object System.Text.UTF8Encoding $false }",
-      '  $psi.StandardOutputEncoding = $enc',
-      '  $psi.StandardErrorEncoding = $enc',
+      '  if (-not $fx_merge) { $psi.StandardOutputEncoding = $enc; $psi.StandardErrorEncoding = $enc }',
       '  $p = New-Object System.Diagnostics.Process',
       '  $p.StartInfo = $psi',
       '  $fx_no = $null',
       '  $fx_spoolUtf8 = New-Object System.Text.UTF8Encoding $false',
       '  try {',
-      '    if (-not $term) {',
+      '    if (-not $term -or $fx_merge) {',
       "      if ($env:FAUXNIX_NATIVE_SPOOL_DIR) { [void][IO.Directory]::CreateDirectory($env:FAUXNIX_NATIVE_SPOOL_DIR); $fx_no = Join-Path $env:FAUXNIX_NATIVE_SPOOL_DIR (([guid]::NewGuid().ToString('N')) + '.out') }",
       '      else { $fx_no = [IO.Path]::GetTempFileName() }',
       '    }',
@@ -3472,10 +3525,14 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       // the no-preamble encoder ($enc) for the start call only.
       '    $fx_prevInEnc = [Console]::InputEncoding',
       '    try { [Console]::InputEncoding = $enc } catch {}',
-      '    try { [void]$p.Start() } finally { try { [Console]::InputEncoding = $fx_prevInEnc } catch {} }',
-      '    if ($term) { $outTask = [FauxnixTextPump]::CopyAsync($p.StandardOutput, [Console]::Out) }',
-      '    else { $outTask = [FauxnixTextPump]::CopyFileAsync($p.StandardOutput, $fx_no) }',
-      '    $errTask = [FauxnixTextPump]::CopyAsync($p.StandardError, [Console]::Error)',
+      '    try {',
+      '      if ($fx_merge) { [FauxnixTextPump]::StartMerged($p, $fx_no) } else { [void]$p.Start() }',
+      '    } finally { try { [Console]::InputEncoding = $fx_prevInEnc } catch {} }',
+      '    if (-not $fx_merge) {',
+      '      if ($term) { $outTask = [FauxnixTextPump]::CopyAsync($p.StandardOutput, [Console]::Out) }',
+      '      else { $outTask = [FauxnixTextPump]::CopyFileAsync($p.StandardOutput, $fx_no) }',
+      '      $errTask = [FauxnixTextPump]::CopyAsync($p.StandardError, [Console]::Error)',
+      '    }',
       // Write the reconstructed bytes ourselves. StreamWriter.WriteLine would
       // append a CRLF even when the one upstream item already ends in LF.
       '    $fx_nitems = @($input | ForEach-Object { [string]$_ })',
@@ -3485,9 +3542,13 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       '    $fx_nbytes = $enc.GetBytes($fx_nraw)',
       '    if ($fx_nbytes.Length -gt 0) { $p.StandardInput.BaseStream.Write($fx_nbytes, 0, $fx_nbytes.Length) }',
       '    $p.StandardInput.Close()',
-      '    [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask))',
+      '    if (-not $fx_merge) { [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask)) }',
       '    [void]$p.WaitForExit()',
-      '    if (-not $term) {',
+      '    if ($fx_merge) {',
+      '      $fx_or = New-Object System.IO.StreamReader($fx_no, $enc)',
+      '      try { [FauxnixTextPump]::CopyAsync($fx_or, [Console]::Out).Wait() }',
+      '      finally { $fx_or.Dispose() }',
+      '    } elseif (-not $term) {',
       '      $fx_or = New-Object System.IO.StreamReader($fx_no, $fx_spoolUtf8)',
       '      try { while (($fx_line = $fx_or.ReadLine()) -ne $null) { $fx_line } }',
       '      finally { $fx_or.Dispose() }',
@@ -3782,13 +3843,26 @@ public sealed class FauxnixBoundedStream : Stream {
   private readonly long limit;
   private readonly long storageLimit;
   private long totalWritten;
+  public bool KeepTail { get; set; }
   public bool Truncated { get; private set; }
   public FauxnixBoundedStream(long limit) {
     this.limit = Math.Max(0, limit);
     this.storageLimit = this.limit + 3;
     this.inner = new MemoryStream((int)Math.Min(this.storageLimit, 65536));
   }
-  public byte[] ToArray() { return inner.ToArray(); }
+  public byte[] ToArray() {
+    byte[] bytes = inner.ToArray();
+    if (KeepTail && inner.Position < inner.Length) {
+      // Unroll the suffix in chronological order. Node cuts both edges
+      // at UTF-8 boundaries after accounting for the separate stderr pipe.
+      int first = bytes.Length - (int)(limit / 2);
+      int next = (int)inner.Position;
+      Array.Reverse(bytes, first, next - first);
+      Array.Reverse(bytes, next, bytes.Length - next);
+      Array.Reverse(bytes, first, bytes.Length - first);
+    }
+    return bytes;
+  }
   public override bool CanRead { get { return false; } }
   public override bool CanSeek { get { return false; } }
   public override bool CanWrite { get { return true; } }
@@ -3802,10 +3876,22 @@ public sealed class FauxnixBoundedStream : Stream {
     long remaining = Math.Max(0, storageLimit - inner.Length);
     int keep = (int)Math.Min((long)count, remaining);
     if (keep > 0) inner.Write(buffer, offset, keep);
+    if (KeepTail && count > keep) {
+      // Only the last half of the budget wraps; the prefix never moves.
+      int capacity = (int)(limit / 2);
+      int pending = Math.Min(count - keep, capacity);
+      while (pending > 0) {
+        if (inner.Position == storageLimit) inner.Position -= capacity;
+        int n = (int)Math.Min(pending, storageLimit - inner.Position);
+        inner.Write(buffer, offset + count - pending, n);
+        pending -= n;
+      }
+    }
     totalWritten += count;
     if (totalWritten > limit) Truncated = true;
   }
   public override void WriteByte(byte value) {
+    if (KeepTail) { base.WriteByte(value); return; }
     if (inner.Length < storageLimit) inner.WriteByte(value);
     totalWritten++;
     if (totalWritten > limit) Truncated = true;
@@ -3864,7 +3950,9 @@ function fx-new-capture($mode, $limit, $spoolPath) {
   if ([string]$mode -eq 'spool') {
     return (New-Object System.IO.FileStream([string]$spoolPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read))
   }
-  return (New-Object FauxnixBoundedStream ([Math]::Max(0, [long]$limit)))
+  $capture = New-Object FauxnixBoundedStream ([Math]::Max(0, [long]$limit))
+  $capture.KeepTail = [string]$mode -eq 'head_tail'
+  return $capture
 }
 function fx-capture-bytes($stream) {
   if ($stream -is [FauxnixBoundedStream]) { return $stream.ToArray() }

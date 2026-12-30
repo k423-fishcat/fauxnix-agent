@@ -1,6 +1,6 @@
 import { parseCommand } from './parser.js';
 import { EXECUTE_TRANSLATION, PURE_TRANSLATION, translateCommandList, wrapScript } from './translator.js';
-import { planPreview } from './mcp-preview.js';
+import { planPreview, rgHeadBody } from './mcp-preview.js';
 import { resolvePowerShell } from './powershell.js';
 import './commands/install-all.js';
 export { FauxnixSession } from './executor.js';
@@ -21,6 +21,8 @@ export function compileCommand(command: string, mode = EXECUTE_TRANSLATION) {
       if (!background && pipeline.commands.length === 1) {
         const preview = planPreview(pipeline.commands[0]);
         if (preview) plans[i].preview = preview;
+      } else if (!background && pipeline.commands.length === 2 && !plans[i].bodyForCwd) {
+        plans[i].body = rgHeadBody(pipeline.commands, plans[i].body);
       }
     });
   }

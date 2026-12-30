@@ -598,15 +598,35 @@ describe.skipIf(!hasPs)(`integration (real ${selectedPowerShell.executable})`, {
       'fauxnix: stderr redirect (2>>) on a non-last pipeline stage is not supported yet; spool the stage first (cmd >out 2>>err; cat out | next) or wait for per-stage fds (#157)',
     ],
     [
-      'cat missing.txt 2>&1 | grep missing',
-      'fauxnix: 2>&1 on a non-last pipeline stage is not supported yet; spool the merged output first (cmd >out 2>&1; cat out | next) or wait for per-stage fds (#157)',
-    ],
-    [
       'echo hi 1>&2 | cat',
       'fauxnix: 1>&2 on a non-last pipeline stage is not supported yet; run the stage separately (cmd 1>&2; next </dev/null) or wait for per-stage fds (#157)',
     ],
   ])('rejects remaining non-last-stage fd redirect in %s', (command, message) => {
     expect(() => translateCommandList(parseCommand(command))).toThrow(message);
+  });
+
+  it('routes non-last stderr per stage and restores both streams', async () => {
+    const merged = await run('cat missing.txt 2>&1 | grep missing');
+    expect(merged).toMatchObject({ exitCode: 0, stdout: 'cat: missing.txt: No such file or directory\n', stderr: '' });
+    const discarded = await run('cat missing.txt 2>/dev/null | grep missing');
+    expect(discarded).toMatchObject({ exitCode: 1, stdout: '', stderr: '' });
+    const mixed = await run('cat missing.txt 2>/dev/null | cat middle.txt 2>&1 | wc -l');
+    expect(mixed).toMatchObject({ exitCode: 0, stdout: '1\n', stderr: '' });
+
+    // Back-to-back raw writes must stay in order. Joining two pipes after
+    // exit would produce ACBD instead of ABCD.
+    const native = `node -e 'const fs=require("fs"); fs.writeSync(1,process.argv[1]); fs.writeSync(2,"B"); fs.writeSync(1,fs.readFileSync(0)); fs.writeSync(2,"D"); process.exitCode=8' 'A "x"'`;
+    expect(await run('printf C | ' + native + ' 2>&1 | cat')).toMatchObject({
+      exitCode: 0, stdout: 'A "x"BCD', stderr: '',
+    });
+    expect(await run('printf C | ' + native + ' 2>/dev/null | cat')).toMatchObject({
+      exitCode: 0, stdout: 'A "x"C', stderr: '',
+    });
+    const last = await run(`echo x 2>&1 | node -e 'console.error("last"); process.exitCode=9'`);
+    expect(last).toMatchObject({ exitCode: 9, stdout: '', stderr: 'last\n' });
+    const failed = await run('echo x 2>/dev/null | cat < no-input.txt');
+    expect(failed.stderr).toContain('no-input.txt');
+    expect(failed.exitCode).toBe(1);
   });
 
   it('last-stage stdout redirect still writes', async () => {
@@ -2588,6 +2608,19 @@ describe.skipIf(!hasPs)(`integration (real ${selectedPowerShell.executable})`, {
       expect(raw.stderr.length).toBe(0);
       expect(raw.nativeStderr?.toString('utf8')).toBe('你好');
       expect(raw.truncated).toBe(true);
+
+      const edges = await host.invoke([
+        "[Console]::Out.Write('A' + ('中😀' * 6601) + 'Z')",
+        "[Console]::Error.Write('F')",
+        rawScript,
+      ].join('\n'), {}, 30_000, undefined, {
+        stdoutMode: 'head_tail', stdoutLimit: 20,
+        stderrMode: 'head_tail', stderrLimit: 20,
+      });
+      expect(edges.stdout.toString('utf8')).toBe('A中😀中😀Z');
+      expect(edges.stderr.toString('utf8')).toBe('F');
+      expect(edges.nativeStderr?.toString('utf8')).toBe('你好世好世界');
+      expect(edges).toMatchObject({ stdoutTruncated: true, stderrTruncated: true, truncated: true });
 
       const next = await host.invoke("[Console]::Out.Write('ok')", {}, 30_000, undefined, {
         stdoutMode: 'capture',

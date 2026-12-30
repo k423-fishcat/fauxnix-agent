@@ -74,7 +74,19 @@ export interface HostInvokeResult {
   nativeStderrSpool?: string;
 }
 
-export type HostStreamMode = 'capture' | 'spool' | 'discard';
+export type HostStreamMode = 'capture' | 'head_tail' | 'spool' | 'discard';
+
+type NativeCaptureResult = { bytesSeen: number; preview?: Buffer };
+
+// Both sources retain bytes past the head cut so the next byte tells us
+// whether we split a UTF-8 codepoint. Never decode across the omitted middle.
+function clipEdges(data: Buffer, head: number, tail: number): Buffer {
+  if (data.length <= head + tail) return data;
+  let start = data.length - tail;
+  while (head > 0 && (data[head] & 0xc0) === 0x80) head--;
+  while (start < data.length && (data[start] & 0xc0) === 0x80) start++;
+  return Buffer.concat([data.subarray(0, head), data.subarray(start)]);
+}
 
 export interface HostOutputLimits {
   stdoutLimit?: number;
@@ -185,12 +197,13 @@ export class PowerShellHost {
     mode: HostStreamMode;
     limit: number;
     tail: Buffer;
+    preview?: Buffer;
     spoolPath?: string;
     spoolFd?: number;
     bytesWritten: number;
     bytesSeen: number;
     ioError?: NativeStderrSpoolError;
-    resolve: (value: { bytesSeen: number }) => void;
+    resolve: (value: NativeCaptureResult) => void;
     reject: (reason: Error) => void;
     timer: NodeJS.Timeout;
   } | null = null;
@@ -728,10 +741,25 @@ export class PowerShellHost {
     // stdout does not complete the request: cancellation, pipe failure and
     // the original deadline still apply while native stderr is pending.
     // Let invokeSerial handle failures so it also removes partial spools.
-    const { bytesSeen: nativeBytes } = await nativePromise;
-    const capturedErr = Buffer.from(Buffer.concat(err));
-    let native = Buffer.alloc(0);
+    const { bytesSeen: nativeBytes, preview } = await nativePromise;
+    let stdout: Buffer = Buffer.concat(out);
+    let capturedErr: Buffer = Buffer.concat(err);
+    let native: Buffer = Buffer.alloc(0);
     let nativeTruncated = false;
+    if (limits?.stdoutMode === 'head_tail') {
+      const limit = limits.stdoutLimit ?? DEFAULT_STDOUT_LIMIT;
+      stdout = clipEdges(stdout, Math.ceil(limit / 2), Math.floor(limit / 2));
+    }
+    if (limits?.stderrMode === 'head_tail') {
+      // The executor joins framed stderr first, then the native pipe. Split
+      // one budget across both, keeping the buffers separate for decoding.
+      const limit = limits.stderrLimit ?? DEFAULT_STDERR_LIMIT;
+      const head = Math.ceil(limit / 2);
+      const tail = Math.floor(limit / 2);
+      nativeTruncated = capturedErr.length + nativeBytes > limit;
+      if (preview) native = clipEdges(preview, Math.max(0, head - capturedErr.length), tail);
+      capturedErr = clipEdges(capturedErr, head, Math.max(0, tail - nativeBytes));
+    }
     const nativeSpool = limits?.nativeStderrSpoolPath;
     if ((limits?.stderrMode ?? 'capture') === 'capture' && nativeSpool && nativeBytes > 0) {
       const remaining = Math.max(
@@ -746,7 +774,7 @@ export class PowerShellHost {
     const n = Number(end.exitCode);
     this.canIdle = end.canIdle === true;
     return {
-      stdout: Buffer.from(Buffer.concat(out)),
+      stdout,
       stderr: capturedErr,
       nativeStderr: native,
       exitCode: Number.isFinite(n) ? n : 0,
@@ -768,9 +796,9 @@ export class PowerShellHost {
     limit: number,
     spoolPath: string | undefined,
     timeoutMs: number,
-  ): Promise<{ bytesSeen: number }> {
+  ): Promise<NativeCaptureResult> {
     this.cancelNativeCapture();
-    return new Promise<{ bytesSeen: number }>((resolve, reject) => {
+    return new Promise<NativeCaptureResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.nativeCapture?.id !== id) return;
         const state = this.nativeCapture;
@@ -810,6 +838,14 @@ export class PowerShellHost {
     if (!data.length) return;
     state.bytesSeen += data.length;
     if (state.ioError || state.mode === 'discard') return;
+    if (state.mode === 'head_tail') {
+      const bytes = state.preview ? Buffer.concat([state.preview, data]) : data;
+      const tail = Math.floor(state.limit / 2);
+      state.preview = bytes.length <= state.limit + 1 ? bytes : Buffer.concat([
+        bytes.subarray(0, state.limit - tail + 1), bytes.subarray(bytes.length - tail),
+      ]);
+      return;
+    }
     let retained = data;
     if (state.mode === 'capture') {
       const remaining = Math.max(0, state.limit + 3 - state.bytesWritten);
@@ -863,7 +899,7 @@ export class PowerShellHost {
       this.nativeCapture = null;
       if (after.length) this.onNativeStderr(after);
       if (ioError) state.reject(ioError);
-      else state.resolve({ bytesSeen: state.bytesSeen });
+      else state.resolve({ bytesSeen: state.bytesSeen, preview: state.preview });
       return;
     }
     const keep = Math.min(state.needle.length - 1, combined.length);

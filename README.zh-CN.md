@@ -43,6 +43,10 @@ node dist/index.js doctor
 
 临时跨项目时，传 `"cwd":"D:/work"`。批处理中的 `cd` 影响后续步骤，调用结束后恢复原目录；环境变量和 `$?` 仍然保留。直接调用原生程序时使用 Windows 路径，例如 `D:/my project`。
 
+批量做互不依赖的搜索时，用 `"stop_on_error":false`，避免 `rg` 无匹配时的退出码 1 跳过后续查询。构建、写入等有依赖的步骤保留默认值。管道前用 `2>/dev/null` 忽略当前命令的错误输出，或用 `2>&1` 合并到下一段，例如 `npm run build 2>&1 | tail -30`。
+
+长日志的文本预览自动显示首尾，批量查询会为后面的步骤留出空间。要读取原始结果，用 `structuredContent` 中的 `stdout` 和 `stderr`，检查 `truncated` 判断原始结果是否超出字节上限。
+
 程序使用当前账户权限运行，请保留客户端的审批机制。详见[安全边界](SECURITY.md)和[兼容性说明](docs/compatibility.md)。
 
 ## 来源

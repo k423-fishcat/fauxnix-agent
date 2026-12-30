@@ -1144,10 +1144,6 @@ describe('translator', () => {
       'fauxnix: stderr redirect (2>>) on a non-last pipeline stage is not supported yet; spool the stage first (cmd >out 2>>err; cat out | next) or wait for per-stage fds (#157)',
     ],
     [
-      'cat missing.txt 2>&1 | grep missing',
-      'fauxnix: 2>&1 on a non-last pipeline stage is not supported yet; spool the merged output first (cmd >out 2>&1; cat out | next) or wait for per-stage fds (#157)',
-    ],
-    [
       'echo x | echo hi 1>&2 | cat',
       'fauxnix: 1>&2 on a non-last pipeline stage is not supported yet; run the stage separately (cmd 1>&2; next </dev/null) or wait for per-stage fds (#157)',
     ],
@@ -1158,6 +1154,19 @@ describe('translator', () => {
   ])('rejects non-last-stage fd redirect in %s', (command, message) => {
     expect(() => translateCommandList(parse(command))).toThrow(FauxnixParseError);
     expect(() => translateCommandList(parse(command))).toThrow(message);
+  });
+
+  it('keeps stage-local stderr out of later redirect setup', () => {
+    const plan = translateCommandList(parse('cat < in 2>/dev/null | node tool.js 2>&1 | head -1 2>err'))[0];
+    expect(plan.redirects).toEqual([{ op: '<', target: 'in' }, { op: '2>', target: 'err' }]);
+    expect(plan.outputRedirects).toEqual([{ op: '2>', target: 'err' }]);
+    for (const command of [
+      'echo a 2>&1 >f | cat',
+      'echo a 2>/dev/null 1>&2 | cat',
+      'echo a 2>&1 <missing | cat',
+    ]) {
+      expect(() => translateCommandList(parse(command)), command).toThrow(FauxnixParseError);
+    }
   });
 
   it('allows all output redirect forms on the last pipeline stage', () => {

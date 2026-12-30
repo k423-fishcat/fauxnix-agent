@@ -18,7 +18,8 @@ vi.mock('../src/executor.js', () => ({
     run = harness.run;
   },
 }));
-import { startMcpServer } from '../src/mcp.js';
+import { bashToolResult, batchToolResult, startMcpServer } from '../src/mcp.js';
+import { OutputCapture } from '../src/utf8.js';
 
 const tracked: Array<[EventEmitter, string]> = [
   [process.stdin, 'end'], [process.stdin, 'close'],
@@ -39,6 +40,33 @@ afterEach(() => {
 });
 
 const successful = { stdout: '', stderr: '', exitCode: 0, timedOut: false, cancelled: false, truncated: false };
+
+describe('MCP output previews', () => {
+  it('keeps UTF-8 boundaries and the raw prefix across writes', () => {
+    const output = new OutputCapture(8, 8);
+    for (const chunk of ['中', '🚀', 'a', 'b'.repeat(1000), '🚀', '末']) output.append(chunk);
+    expect(output.text).toBe('中🚀a');
+    expect(output.preview).toEqual({ head: '中', tail: '末' });
+    const small = new OutputCapture(2, 2);
+    small.append('中文');
+    expect(small.text).toBe('');
+    expect(small.preview).toEqual({ head: '', tail: '' });
+  });
+
+  it('explains skipped searches and invalid rg globs without rewriting results', () => {
+    const stopped = batchToolResult([{ command: 'rg missing src' }, { command: 'pwd' }], {
+      results: [{ ...successful, exitCode: 1 }], stopReason: 'command_failed',
+    }, 'search');
+    expect(stopped.structuredContent.steps[0]).toMatchObject({ exitCode: 1, hint: expect.stringContaining('stop_on_error:false') });
+    expect(stopped.structuredContent.steps[1].status).toBe('skipped');
+    const stderr = 'rg: missing*.ts: invalid path (os error 123)\n';
+    const mixed = bashToolResult({ ...successful, stdout: 'hit\n', stderr, exitCode: 2 }, 'search', false);
+    expect(mixed.structuredContent).toMatchObject({ stdout: 'hit\n', stderr, exitCode: 2 });
+    expect(mixed.content[0].text).toContain("rg -g '*.ts'");
+    expect(bashToolResult({ ...successful, stderr: stderr.replace('*', '') }, 'search', false)
+      .structuredContent).not.toHaveProperty('hint');
+  });
+});
 
 describe('MCP single-command transport contract', () => {
   it.each(['x', '\u0000', '\\'])('bounds duplicated JSON output for %j', async (character) => {

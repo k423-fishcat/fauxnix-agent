@@ -42,9 +42,14 @@ unchanged.
 - Timeout and stdout/stderr limits cover the complete batch, not each step.
 - Output defaults and maxima are 256 KiB stdout and 64 KiB stderr, leaving
   room for duplicated text/structured output and JSON escaping in stdio.
+- Structured results spend each stream's budget in order. If the text for a
+  stream exceeds 16 KiB or its lower caller limit, the text preview shares
+  that space across the planned steps, retaining the start and end of long
+  logs. A clipped preview never changes the structured prefix or a redirect.
 - `stop_on_error` defaults to true. Timeout, cancellation, and host startup
   failure always stop; ordinary nonzero exits may continue when explicitly
-  requested.
+  requested. Set it to false for independent searches: no matches from
+  `rg` is an ordinary exit 1.
 - Structured content reports every requested step as completed, failed,
   timed-out, cancelled, infrastructure-error, compile-error, or skipped.
   Ordinary shell failure is not an MCP protocol failure.

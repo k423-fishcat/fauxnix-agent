@@ -6,9 +6,8 @@ focused implementation RFC the audit asked for.
 
 ## Why
 
-`translateCommandList` concatenates every pipeline command's redirects into one
-segment-level list. The executor then applies that list to the **whole**
-pipeline after capture.
+Applying one segment-level redirect list to the whole pipeline can send the
+right bytes to the wrong command or file.
 
 Two independently reproduced failures (fixed in #147):
 
@@ -25,14 +24,12 @@ the caller's stdout.
 #147 applied last-stage output and per-stage `<`. That made a previously
 accidental identity-pipe look wrong (`echo hi >f | cat` truncated `f` empty
 and printed `hi`). C-6 first slice (#157): **fail loud** at translate time
-for non-last `>` `>>` `&>` `&>>` (#175). The safety-completion slice extends
-that rejection to `2>` `2>>` `2>&1` `1>&2`: those operators are just as
-silently wrong when Node applies only the last stage's fds. Full routed
-in-stage stdout/stderr remains the #157 follow-up; this is not C-6 completion.
+for non-last `>` `>>` `&>` `&>>` (#175). A non-last stage now owns its
+stderr discard and merge operations directly.
 
 ## Contract
 
-- Prep still walks **all** redirects left-to-right (failed earlier `>` must not
+- Prep walks file redirects left-to-right (failed earlier `>` must not
   truncate a later file). Missing `<` targets still fail before the command.
 - **Output apply** (captured stdout/stderr → files / discard) uses the **last**
   stage's redirects only.
@@ -44,14 +41,15 @@ in-stage stdout/stderr remains the #157 follow-up; this is not C-6 completion.
 - Successive stdout redirects last-win: `>/dev/null >file` writes the command
   output to `file`; `>file >/dev/null` truncates `file` and discards output.
   `2>/dev/null` must not undo a prior `>/dev/null`.
-- Every output-affecting redirect on a non-last stage — `>` `>>` `2>` `2>>`
-  `&>` `&>>` `2>&1` `1>&2` — **fails at translate time**. The error gives an
-  operation-specific workaround: spool stdout/stderr and feed the next stage,
-  spool merged output for `2>&1`, or run a `1>&2` stage separately with empty
-  input for the next command. `<` remains supported per-stage.
-- These rejections are fail-loud safety while the executor has only
-  last-stage output ownership. They do not implement routed stage fds and do
-  not close #157/C-6.
+- Before a pipe, `2>/dev/null` discards that stage's diagnostics and `2>&1`
+  sends them to the next stage. The last of those two redirects wins.
+  Put `< file` first; input setup errors happen before the stage runs.
+- For a native command with `2>&1`, the child inherits one shared output
+  handle so stdout and stderr writes retain their order. The host restores its
+  handles immediately after launch. Pipeline stages still buffer text before
+  the next command consumes it.
+- Non-last file redirects (`>`, `>>`, `2>file`, `2>>`, `&>`, `&>>`) and
+  `1>&2` still fail at translation time.
 
 ## Non-goals
 
@@ -67,7 +65,9 @@ in-stage stdout/stderr remains the #157 follow-up; this is not C-6 completion.
 - `printf x | cat < fruits.txt | head -1` → `apple`.
 - Existing `> >> 2>/dev/null 2>&1` and failed-`>` order tests stay green.
 - `echo hi >f | cat` → translate-time `FauxnixParseError` (C-6 first slice).
-- `cat missing 2>e | cat`, `2>>`, `2>&1`, and `1>&2` on any non-last stage →
-  operation-specific translate-time `FauxnixParseError` (safety completion).
+- `cat missing 2>&1 | grep missing` → diagnostic on stdout, status 0.
+- `cat missing 2>/dev/null | grep missing` → no output, status 1.
+- `cat missing 2>e | cat`, `2>>` and `1>&2` on any non-last stage →
+  operation-specific translate-time `FauxnixParseError`.
 - `echo hi >f` and last-stage `echo hi | cat >f` still write.
 - Last-stage `2>` `2>>` `2>&1` `1>&2` still execute and match Git Bash.

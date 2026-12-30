@@ -38,6 +38,29 @@ describe('portable MCP stdio integration', () => {
         name: 'exec', arguments: { file: process.execPath, args: ['-'], stdin: "process.stdout.write('$HOME')" },
       });
       expect(direct.structuredContent).toMatchObject({ exitCode: 0, stdout: '$HOME' });
+      const log = await client.callTool({
+        name: 'exec', arguments: {
+          file: process.execPath, args: ['-'], stdout_limit_bytes: 8, stderr_limit_bytes: 0,
+          stdin: "process.stdout.write('HEAD'+'x'.repeat(200000)+'TAIL');process.stderr.write('hidden')",
+        },
+      });
+      expect(log.structuredContent).toMatchObject({
+        stdout: 'HEADxxxx', stderr: '', stdoutTruncated: true, stderrTruncated: true, exitCode: 0,
+      });
+      const logText = (log.content as { text: string }[])[0].text;
+      expect(logText).toContain('HEAD\n[fauxnix: output truncated: stdout after 4 bytes; last 4 bytes follow]\nTAIL');
+      expect(logText).not.toContain('hidden');
+      const preview = await client.callTool({
+        name: 'exec', arguments: {
+          file: process.execPath, args: ['-'], stdin: "process.stdout.write('BEGIN'+'x'.repeat(30000)+'END')",
+        },
+      });
+      const previewText = (preview.content as { text: string }[])[0].text;
+      expect(previewText).toMatch(/^BEGIN.*\n\[fauxnix: preview .*structuredContent.*\]\n.*END$/);
+      expect(previewText.length).toBeLessThan(17000);
+      expect(preview.structuredContent).toMatchObject({
+        stdout: 'BEGIN' + 'x'.repeat(30000) + 'END', truncated: false,
+      });
       const missing = await client.callTool({ name: 'quality_shell', arguments: { command: 'echo fixture' } });
       expect(missing.isError).toBe(true);
       expect(missing.structuredContent).toMatchObject({ exitCode: 127, timedOut: false, cancelled: false });
