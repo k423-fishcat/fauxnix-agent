@@ -15,6 +15,11 @@ Using `cd` to run one command in a second project also changed later calls.
   or implicit final newline. Close stdin even when empty. Reject Windows batch
   shims. Use the same serialized session, inherited environment, last exit
   status, output budgets, cancellation and result shape as `bash`.
+- If the program closes stdin early (e.g. `rg -m 1`), keep its actual exit
+  status. On Windows, `exec` checks up to the first 64 KiB of stdout and
+  stderr separately. Valid UTF-8 wins; invalid UTF-8 in that sample selects
+  GBK for that stream. `FAUXNIX_NATIVE_ENCODING=ansi` forces GBK for both.
+  Output limits count UTF-8 bytes after decoding.
 - `cwd` on `bash`, `bash_batch` or `exec` is relative to the session unless
   absolute. Validate before executing; apply once, including across batch
   steps. Restore the directory, previous directory and directory stack even
@@ -37,5 +42,6 @@ No change to the existing library `cwd` option or unscoped session behavior.
 ## Tests
 
 Exercise the published stdio server with a native argv/stdin probe, output
-clipping, timeout, failure, and subsequent calls. Compare real PowerShell
+clipping, timeout, failure, and subsequent calls. Check early stdin closure
+and split UTF-8/GBK characters with real child processes. Compare real PowerShell
 argument and directory behavior with the expected literals and session state.

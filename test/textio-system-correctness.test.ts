@@ -106,7 +106,17 @@ describe('date option values', () => {
   });
 });
 
-describe('Unicode character counts', () => {
+describe('wc counters', () => {
+  it('skips unrequested counters and reads the file at most once', () => {
+    const lines = bodyOf('wc -l input.txt -');
+    expect(lines).not.toContain('fx-wdcount');
+    expect(lines).not.toContain('fx-splitlines');
+    expect(lines).not.toContain('GetByteCount');
+    expect(lines.match(/ReadAllBytes/g)).toHaveLength(1);
+    expect(bodyOf('wc -lwc input.txt').match(/ReadAllBytes/g)).toHaveLength(1);
+    expect(bodyOf('wc -c input.txt')).not.toContain('ReadAllBytes');
+  });
+
   it('counts surrogate pairs once for wc -m, on both stdin and file paths', () => {
     const body = bodyOf('wc -m input.txt -');
     expect(body).toContain('[char]::IsHighSurrogate');

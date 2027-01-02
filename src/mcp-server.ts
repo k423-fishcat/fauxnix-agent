@@ -309,15 +309,8 @@ export async function startMcpServer(): Promise<void> {
       // Schedule cleanup after storing the promise so transport.close callbacks
       // can request shutdown again without disposing the session twice.
       shutdownPromise = Promise.resolve().then(async () => {
-        try {
-          await runtime.dispose();
-        } finally {
-          try {
-            await server.close();
-          } catch {
-            /* best effort, including partially connected transports */
-          }
-        }
+        // Closing the SDK aborts active requests. Disposal waits for them.
+        await Promise.all([runtime.dispose(), server.close().catch(() => undefined)]);
       });
     }
     return shutdownPromise;

@@ -103,7 +103,7 @@ per-frame runspace `Stop()` (roadmap B3) is not implemented.
 | MCP `extra.signal` abort | `ChildProcess.kill()` on the selected PowerShell host. Result: `cancelled: true`, exit **130**. Later list segments do not run. |
 | `timeout_ms` / `ExecOptions.timeoutMs` (default 120s) | Same kill. Result: `timedOut: true`, exit **124**. |
 | `fauxnix_session reset` / `dispose()` | Kill host, remove the session's private temp directory. Reset re-prewarms the same session object. |
-| Stdio EOF / SIGINT / SIGTERM | Idempotent dispose (MCP: also during the cold-start prewarm). |
+| Stdio EOF / SIGINT / SIGTERM | MCP aborts active commands, skips queued requests and disposes the session once, including during cold-start prewarm. |
 | Host dies mid-frame | That frame fails; the script is **not** retried. Next `run()` cold-starts. |
 
 On Windows, timeout or cancellation of a direct MCP `exec` first tries

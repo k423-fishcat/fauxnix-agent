@@ -762,17 +762,14 @@ export function globOperandExpr(w: Word): string {
   // quoting-aware walk: only UNQUOTED metas stay glob-active.
   if (lit !== null && !/[*?[]/.test(lit)) return pathExpr(normalizeLiteralPath(lit));
   const chunks: string[] = [];
-  const mergeable = (s: string | undefined): s is string =>
-    typeof s === 'string' && s.startsWith("'") && s.endsWith("'") && s.length >= 2;
-  const pushChunk = (s: string) => {
-    const prev = chunks.length ? chunks[chunks.length - 1] : undefined;
-    if (mergeable(prev) && mergeable(s)) {
-      // fold adjacent string literals: ('a' + '*' + 'b') → ('a*b'); psStr has
-      // already doubled any embedded quotes, so plain concatenation is safe.
-      chunks[chunks.length - 1] = "'" + prev.slice(1, -1) + s.slice(1, -1) + "'";
-      return;
-    }
-    chunks.push(s);
+  let text = '';
+  const flushText = () => {
+    if (!text) return;
+    // A drive mount can span several word parts. Escape quoted globs first,
+    // then normalize the leading path before quoting it for PowerShell.
+    if (!chunks.length && /^\/[a-z]\//i.test(text)) text = normalizeLiteralPath(text);
+    chunks.push(psStr(text));
+    text = '';
   };
   const walk = (parts: WordPart[], quoted: boolean): void => {
     for (const p of parts) {
@@ -782,9 +779,10 @@ export function globOperandExpr(w: Word): string {
       }
       if (p.kind === 'Text' || p.kind === 'SingleQuoted') {
         const literal = quoted || p.kind === 'SingleQuoted' || (p.kind === 'Text' && p.escaped === true);
-        pushChunk(psStr(literal ? wcEscapeLiteral(p.text) : p.text));
+        text += literal ? wcEscapeLiteral(p.text) : p.text;
         continue;
       }
+      flushText();
       const expr = exprOfWord([p]);
       chunks.push(quoted ? '[WildcardPattern]::Escape([string](' + expr + '))' : '([string](' + expr + '))');
     }
@@ -795,11 +793,13 @@ export function globOperandExpr(w: Word): string {
       (first.text.startsWith('~/') || (first.text === '~' && (!second || slashFollows)))) {
     // Bash treats the expanded home as quoted, not the glob in the suffix.
     walk([{ kind: 'Var', name: 'HOME' }], true);
-    if (first.text.length > 1) pushChunk(psStr(first.text.slice(1)));
+    text = first.text.slice(1);
     walk(w.slice(1), false);
   } else {
     walk(w, false);
   }
+  flushText();
+  if (!chunks.length) return "''";
   if (chunks.length === 1) return chunks[0];
   return '(' + chunks.join(' + ') + ')';
 }
@@ -3907,12 +3907,6 @@ $fx_proto = New-Object System.IO.StreamWriter($fx_out, $fx_utf8, 8192, $true)
 $fx_proto.NewLine = [string][char]10
 $fx_proto.AutoFlush = $true
 $fx_proto.WriteLine('{"v":2,"type":"ready","capabilities":{"cancel":false,"maxChunkBytes":65536,"stderrMarker":true}}')
-function fx-b64([byte[]]$bytes, $off, $len) {
-  if ($len -le 0) { return '' }
-  $slice = New-Object byte[] $len
-  [Array]::Copy($bytes, $off, $slice, 0, $len)
-  return [Convert]::ToBase64String($slice)
-}
 function fx-emit-chunks($type, $id, [byte[]]$bytes, $limit, [ref]$seq) {
   $n = 0
   if ($null -ne $bytes) { $n = $bytes.Length }
@@ -3938,7 +3932,7 @@ function fx-emit-chunks($type, $id, [byte[]]$bytes, $limit, [ref]$seq) {
   while ($off -lt $use) {
     $len = $use - $off
     if ($len -gt 65536) { $len = 65536 }
-    $b64 = fx-b64 $bytes $off $len
+    $b64 = [Convert]::ToBase64String($bytes, $off, $len)
     $fx_proto.WriteLine('{"v":2,"type":"' + $type + '","id":"' + $id + '","seq":' + $seq.Value + ',"dataB64":"' + $b64 + '"}')
     $seq.Value = $seq.Value + 1
     $off += $len
@@ -3955,9 +3949,9 @@ function fx-new-capture($mode, $limit, $spoolPath) {
   return $capture
 }
 function fx-capture-bytes($stream) {
-  if ($stream -is [FauxnixBoundedStream]) { return $stream.ToArray() }
-  if ($stream -is [System.IO.MemoryStream]) { return $stream.ToArray() }
-  return (New-Object byte[] 0)
+  # Keep byte[] intact: enumerating it boxes every byte before frame encoding.
+  if ($stream -is [FauxnixBoundedStream] -or $stream -is [System.IO.MemoryStream]) { return ,$stream.ToArray() }
+  return ,([byte[]]::new(0))
 }
 # Captured at startup, from the script's own location (never from the
 # user-mutable environment).
@@ -4039,10 +4033,8 @@ while ($true) {
   if ($null -ne $fx_req -and $null -ne $fx_req.PSObject.Properties['v']) {
     if ([int]$fx_req.v -eq 2) { $fx_v2 = $true }
   }
-  $fx_outBytes = New-Object byte[] 0
-  $fx_errBytes = New-Object byte[] 0
-  if ($null -ne $fx_msOut) { $fx_outBytes = fx-capture-bytes $fx_msOut }
-  if ($null -ne $fx_msErr) { $fx_errBytes = fx-capture-bytes $fx_msErr }
+  $fx_outBytes = fx-capture-bytes $fx_msOut
+  $fx_errBytes = fx-capture-bytes $fx_msErr
   try { if ($null -ne $fx_outW) { $fx_outW.Dispose() } } catch {}
   try { if ($null -ne $fx_errW) { $fx_errW.Dispose() } } catch {}
   try { if ($null -ne $fx_msOut -and $fx_msOut -ne [System.IO.Stream]::Null) { $fx_msOut.Dispose() } } catch {}

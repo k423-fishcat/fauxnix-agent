@@ -23,6 +23,7 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     writeFileSync(join(directory, 'lines.txt'), 'a\nb\nc\n');
     writeFileSync(join(directory, 'unicode.txt'), 'A😀e\u0301\n');
     writeFileSync(join(directory, 'empty.txt'), '');
+    writeFileSync(join(directory, 'gbk.txt'), Buffer.from([0xd6, 0xd0, 13, 10, 97]));
     session = new FauxnixSession();
   });
 
@@ -75,6 +76,11 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     ['wc -m unicode.txt', '5 unicode.txt\n'],
     ['wc -m empty.txt', '0 empty.txt\n'],
     ["printf 'A😀é\\n' | wc -m", '5\n'],
+    ['wc -l gbk.txt', '1 gbk.txt\n'],
+    ['wc -c gbk.txt', '5 gbk.txt\n'],
+    ['wc gbk.txt', '1 2 5 gbk.txt\n'],
+    ['wc -lwmc gbk.txt', '1 2 4 5 gbk.txt\n'],
+    ["printf 'a b' | wc -lc gbk.txt -", '1 5 gbk.txt\n1 3 -\n2 8 total\n'],
   ])('executes %s', async (command, stdout) => {
     const result = await session.run(translateCommandList(parseCommand(command)), { cwd: directory });
     expect(result.exitCode, result.stderr).toBe(0);

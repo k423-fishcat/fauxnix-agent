@@ -6,6 +6,7 @@ import { literalOfWord, normalizeLiteralPath, PURE_TRANSLATION, translateSimple 
 // The execution path still owns exit status, chain semantics, and UTF-8 clipping.
 // A miss always returns to the already translated PowerShell command.
 const MAX_PREVIEW_BYTES = 1024 * 1024;
+const TAIL_PROBE_BYTES = 16 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function literal(word: Word): string | undefined {
@@ -105,10 +106,20 @@ export function planPreview(cmd: ShellCommand): Preview | undefined {
         const info = await handle.stat();
         if (!info.isFile()) return;
         if (name === 'wc' && args[0] === '-c') return info.size + ' ' + file + '\n';
-        if (info.size > MAX_PREVIEW_BYTES) return;
-        const bytes = Buffer.allocUnsafe(info.size + 1);
-        if ((await handle.read(bytes)).bytesRead !== info.size) return;
-        const text = utf8.decode(bytes.subarray(0, info.size));
+        const probeTail = info.size > MAX_PREVIEW_BYTES;
+        if (probeTail && name !== 'tail') return;
+        const size = probeTail ? TAIL_PROBE_BYTES : info.size;
+        const bytes = Buffer.allocUnsafe(size + 1);
+        if ((await handle.read(bytes, 0, bytes.length, info.size - size)).bytesRead !== size) return;
+        let offset = 0;
+        if (probeTail) {
+          // Only ASCII is independent of the whole-file UTF-8/GBK decision.
+          // A GBK lead byte outside the run might consume its first byte.
+          offset = size;
+          while (offset && bytes[offset - 1] > 0 && bytes[offset - 1] < 128) offset--;
+          offset++;
+        }
+        const text = utf8.decode(bytes.subarray(offset, size));
         if (text.startsWith('\ufeff')) return;
         if (name === 'cat') return text;
         if (name === 'wc') {
@@ -118,6 +129,8 @@ export function planPreview(cmd: ShellCommand): Preview | undefined {
         }
         const lines = text.replace(/\r\n?/g, '\n').split('\n');
         if (lines.at(-1) === '') lines.pop();
+        // The first line of a suffix may start in the middle of a record.
+        if (probeTail && lines.length <= -start) return;
         const selected = lines.slice(start, end);
         return selected.length ? selected.join('\n') + '\n' : '';
       } finally {

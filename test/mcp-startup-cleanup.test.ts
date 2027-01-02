@@ -1,7 +1,7 @@
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const session = vi.hoisted(() => ({ prewarm: vi.fn(), dispose: vi.fn() }));
+const session = vi.hoisted(() => ({ prewarm: vi.fn(), dispose: vi.fn(), exec: vi.fn(), reset: vi.fn() }));
 vi.mock('../src/executor.js', () => ({
   FauxnixSession: class {
     id = 'startup-test';
@@ -9,6 +9,8 @@ vi.mock('../src/executor.js', () => ({
     env = {};
     prewarm = session.prewarm;
     dispose = session.dispose;
+    exec = session.exec;
+    reset = session.reset;
   },
 }));
 
@@ -23,6 +25,8 @@ beforeEach(() => {
   vi.stubEnv('FAUXNIX_MCP_PREWARM', '1');
   session.prewarm.mockReset().mockResolvedValue(undefined);
   session.dispose.mockReset().mockResolvedValue(undefined);
+  session.exec.mockReset();
+  session.reset.mockReset();
   input = new PassThrough();
   vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as unknown as typeof process.stdin);
   signalListeners = signals.map((signal) => process.listeners(signal));
@@ -120,6 +124,35 @@ describe('MCP startup failure cleanup', () => {
     input.emit('close');
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(session.dispose).toHaveBeenCalledOnce();
+    expectListenersRemoved();
+  });
+
+  it('aborts the active command and drops queued work on stdin EOF', async () => {
+    const { McpRuntime } = await import('../src/mcp-runtime.js');
+    const { startMcpServer } = await import('../src/mcp.js');
+    const use = vi.spyOn(McpRuntime.prototype, 'use');
+    const reset = vi.spyOn(McpRuntime.prototype, 'reset');
+    session.exec.mockImplementationOnce((_file, _args, _stdin, { signal }) =>
+      new Promise((resolve) => signal.addEventListener('abort', () => resolve({
+        stdout: '', stderr: '', cancelled: true, exitCode: 130, timedOut: false, truncated: false,
+      }), { once: true })));
+
+    await startMcpServer();
+    const call = (id: number, name: string, args: Record<string, string>) =>
+      input.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    call(1, 'exec', { file: 'running' });
+    await vi.waitFor(() => expect(session.exec).toHaveBeenCalledOnce());
+    call(2, 'exec', { file: 'queued' });
+    call(3, 'fauxnix_session', { action: 'reset' });
+    await vi.waitFor(() => {
+      expect(use).toHaveBeenCalledTimes(2);
+      expect(reset).toHaveBeenCalledOnce();
+    });
+    input.end();
+    await vi.waitFor(() => expect(session.dispose).toHaveBeenCalledOnce());
+    expect(session.exec.mock.calls[0][3].signal.aborted).toBe(true);
+    expect(session.exec).toHaveBeenCalledOnce();
+    expect(session.reset).not.toHaveBeenCalled();
     expectListenersRemoved();
   });
 

@@ -34,6 +34,20 @@ describe.skipIf(!runnable)('session HOME / quote-aware globbing / literal creati
   });
   const run = (command: string) => session.run(translateCommandList(parseCommand(command)), { cwd: directory });
 
+  it('expands only unquoted wildcards after a drive mount', async () => {
+    const mount = directory.replaceAll('\\', '/').replace(/^([a-z]):/i, '/$1');
+    const file = join(directory, 'mounted', 'sample.ts');
+    mkdirSync(join(directory, 'mounted'));
+    writeFileSync(file, 'hit\n');
+    const pattern = mount + '/mounted/s*.ts';
+    const count = await run('wc -c ' + pattern.replaceAll(' ', '\\ '));
+    expect(count.exitCode, count.stderr).toBe(0);
+    expect(count.stdout).toMatch(/^4 .*\\mounted\\sample\.ts\n$/);
+    expect((await run('wc -c "' + mount + '/mounted"/s*.ts')).stdout).toBe(count.stdout);
+    expect((await run('head -1 "' + mount + '/mounted"/s?m*.ts')).stdout).toBe('hit\n');
+    expect((await run('head -1 "' + pattern + '"')).exitCode).toBe(1);
+  });
+
   it('rm with a quoted glob deletes nothing and reports the literal name (GNU parity)', async () => {
     const result = await run("rm 'a*b'");
     expect(result.exitCode).toBe(1);

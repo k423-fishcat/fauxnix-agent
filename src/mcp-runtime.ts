@@ -31,6 +31,7 @@ function loadEngine(): Engine {
 export class McpRuntime {
   private live?: Live;
   private tail = Promise.resolve();
+  private closing = false;
   private failedStamp?: string;
   private notice?: string;
   private readonly automatic = process.env.FAUXNIX_MCP_RELOAD !== '0';
@@ -40,7 +41,10 @@ export class McpRuntime {
   // A batch owns its generation from compilation to the last result. A reload
   // cannot transfer a session while an earlier call is waiting for its lock.
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.tail.then(fn);
+    const result = this.tail.then(() => {
+      if (this.closing) throw new Error('fauxnix: MCP connection closed');
+      return fn();
+    });
     this.tail = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -134,7 +138,9 @@ export class McpRuntime {
     });
   }
 
-  dispose(): Promise<void> {
-    return this.enqueue(async () => { await this.live?.session.dispose(); });
+  async dispose(): Promise<void> {
+    this.closing = true;
+    await this.tail;
+    await this.live?.session.dispose();
   }
 }

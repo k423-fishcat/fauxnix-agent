@@ -8,11 +8,18 @@ Keep normal translation and batch preflight. At execution only, a simple MCP
 `pwd` or single-file `cat`, line `head`/`tail`, numeric `sed -n` preview or
 `wc -l`/`wc -c` can skip the PowerShell round trip. Use the session cwd,
 standard output limits and list status. Fall back to the existing translation
-for expansions, pipes, redirects and missing files. For text reads, defer files
-over 1 MiB, BOM and non-UTF-8 handling to the host. `wc -c` uses file size
+for expansions, pipes, redirects and missing files. Full text previews accept
+UTF-8 files up to 1 MiB without a BOM. `wc -c` uses file size
 alone for regular files of any size, regardless of encoding.
 Recognize literal drive mounts such as `"/d/my project/a.ts"` as file operands
 in both paths. Quoting protects spaces and wildcard characters.
+
+For larger files, `tail -N` (including the default ten lines) probes only the
+last 16 KiB, requesting one extra byte to detect growth. Use the ASCII suffix
+after skipping one possible GBK continuation byte. Require a line boundary
+before all requested lines; a partial first line never counts. Normalize CRLF
+and CR to LF and emit a final LF as the host does. Fall back to the host for
+short reads, growth, insufficient lines, NUL or non-ASCII in the selected text.
 
 For native `rg`, expand plain unquoted path operands like `src/*.ts` and
 `src/{a,b}.ts` at execution. Keep search expressions, option values and quoted

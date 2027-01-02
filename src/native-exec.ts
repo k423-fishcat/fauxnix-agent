@@ -1,3 +1,4 @@
+import { isAscii } from 'node:buffer';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -43,14 +44,45 @@ function executable(file: string, env: NodeJS.ProcessEnv): string {
 // Decode across chunk boundaries. Keep draining after reaching the limit so
 // a verbose child can still exit, but never resume after a clipped character.
 function capture(limit: number, previewBytes = 0) {
-  const decoder = new TextDecoder(resolveNativePref(), { ignoreBOM: true });
+  const pref = resolveNativePref();
+  let decoder = new TextDecoder(pref, { ignoreBOM: true });
   const stream = new OutputCapture(limit, Math.min(previewBytes, limit));
+
+  // Windows tools may write GBK. Probe each stream independently, passing
+  // ASCII straight through and retaining at most 64 KiB for strict UTF-8.
+  let remaining = process.platform === 'win32' && pref === 'utf8' && limit ? 64 * 1024 : 0;
+  let sample: Buffer | undefined;
+  function write(chunk?: Buffer) {
+    if (stream.truncated && !stream.previewBytes) return;
+    if (chunk && remaining > 0) {
+      if (!sample && isAscii(chunk)) {
+        remaining -= chunk.length;
+      } else {
+        sample ??= Buffer.allocUnsafe(remaining);
+        const n = chunk.copy(sample, sample.length - remaining);
+        remaining -= n;
+        if (n === chunk.length) return;
+        chunk = chunk.subarray(n);
+      }
+    }
+    if (sample) {
+      const bytes = sample.subarray(0, sample.length - remaining);
+      // The probe boundary, unlike EOF, may fall inside a UTF-8 character.
+      try {
+        new TextDecoder('utf8', { fatal: true }).decode(bytes, { stream: !!chunk });
+      } catch {
+        decoder = new TextDecoder('gbk', { ignoreBOM: true });
+      }
+      stream.append(decoder.decode(bytes, { stream: true }));
+      sample = undefined;
+    }
+    stream.append(decoder.decode(chunk, { stream: !!chunk }));
+  }
   return {
-    write(chunk: Buffer) {
-      if (!stream.truncated || stream.previewBytes) stream.append(decoder.decode(chunk, { stream: true }));
-    },
+    write,
     finish(diagnostic = '') {
-      stream.append(decoder.decode() + diagnostic);
+      write();
+      stream.append(diagnostic);
       return stream;
     },
   };
@@ -126,9 +158,9 @@ export function execNative(
     }
     child.stdout.on('error', streamFailed);
     child.stderr.on('error', streamFailed);
-    // Programs may exit without consuming all input (e.g. head).
+    // Early readers (e.g. rg -m 1) can close stdin with write EOF on Windows.
     child.stdin.on('error', (error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') streamFailed(error);
+      if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET' && error.code !== 'EOF') streamFailed(error);
     });
     opts.signal?.addEventListener('abort', cancel, { once: true });
     timer = setTimeout(() => {

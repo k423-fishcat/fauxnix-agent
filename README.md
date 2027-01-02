@@ -59,6 +59,8 @@ The installer writes an absolute Node path and the path to this checkout's `dist
 
 ## Development and origin
 
-This checkout is **v2.4.0**. **110 translated commands · 2,127 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
+This checkout is **v2.4.0**. **110 translated commands · 2,143 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
+
+Compare two built checkouts with `node scripts/benchmark-runtime-workloads.mjs D:/baseline .`. The benchmark checks output and times warm sessions, including a 256 KiB host response, `wc -l` on 8 MiB and `tail -20` on 1 MiB and 8 MiB logs. Timings exclude startup, translation and MCP transport.
 
 Based on [20000419/fauxnix at 2ab1939](https://github.com/20000419/fauxnix/tree/2ab1939) and its contributors. This independent source snapshot preserves the original [MIT license](LICENSE). Historical benchmarks and numbered upstream RFC references refer to the original project.

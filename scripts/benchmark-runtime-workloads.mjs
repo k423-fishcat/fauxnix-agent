@@ -1,7 +1,7 @@
 // Compare two independently built checkouts; do not synthesize the baseline
 // by editing the optimized script. Timings exclude fixture setup and boot.
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -20,6 +20,9 @@ assert.ok(Number.isInteger(envCount) && envCount >= 0 && envCount <= 1000);
 const median=v=>[...v].sort((a,b)=>a-b)[Math.floor(v.length/2)];
 const environments={};
 const previewRow='NEEDLE '+'x'.repeat(120)+'\n'; // 128 ASCII bytes
+const finalRow=previewRow.replace('NEEDLE','ENDLOG');
+const payload=previewRow.repeat(2047)+finalRow;
+const mcpLimits={stdoutLimit:262144,stderrLimit:65536,previewBytes:16384};
 async function prepare(name,repo){
   const {FauxnixSession}=await import(pathToFileURL(join(repo,'dist/executor.js')));
   const {parseCommand}=await import(pathToFileURL(join(repo,'dist/parser.js')));
@@ -28,16 +31,26 @@ async function prepare(name,repo){
   const session=new FauxnixSession();
   const directory=join(root,name);mkdirSync(directory);mkdirSync(join(directory,'src','lib'),{recursive:true});mkdirSync(join(directory,'data'));
   writeFileSync(join(directory,'small.txt'),previewRow.repeat(32)); // 4 KiB
-  writeFileSync(join(directory,'large.txt'),previewRow.repeat(65536)); // 8 MiB
+  writeFileSync(join(directory,'response.txt'),payload); // 256 KiB
+  writeFileSync(join(directory,'threshold.txt'),previewRow.repeat(8191)+finalRow); // 1 MiB
+  writeFileSync(join(directory,'large.txt'),previewRow.repeat(65535)+finalRow); // 8 MiB
   for(let i=0;i<envCount;i++)session.env['FX_BENCH_'+i]='value-'+i;
   await session.prewarm();
   const compile=s=>translateCommandList(parseCommand(s));
+  // Checkouts before the MCP engine split used ordinary translation for all reads.
+  const engine=join(repo,'dist/mcp-engine.js');
+  const compileMcp=existsSync(engine)?(await import(pathToFileURL(engine))).compileCommand:compile;
   await session.run(compile(':'),{cwd:directory});
-  environments[name]={session,directory,compile};
+  environments[name]={session,directory,compile,compileMcp};
 }
 const workloads={
   head_small:'head -n 10 small.txt',
   head_large:'head -n 10 large.txt',
+  // A local assignment forces the host even when file previews are enabled.
+  mcp_host_256k:'FX_CHECK=1 cat response.txt',
+  mcp_wc_lines:'wc -l large.txt',
+  mcp_tail_1m:'tail -20 threshold.txt',
+  mcp_tail_8m:'tail -20 large.txt',
   read_report:Array.from({length:32},(_,i)=>`printf 'line${i}\\n'`).join('; '),
   state_updates:Array.from({length:16},(_,i)=>`FX_VAR=${i}; printf "$FX_VAR"`).join('; '),
   rename:"sed -i 's/oldName/newName/g' src/a.ts src/b.ts && printf 'src/a.ts\\nsrc/b.ts\\n' > result6.txt",
@@ -52,19 +65,28 @@ try{
       const order=r%2?['candidate','baseline']:['baseline','candidate'];
       const answers={};
       for(const name of order){
-        const {session,directory,compile}=environments[name];
+        const {session,directory,compile,compileMcp}=environments[name];
         writeFileSync(join(directory,'src/a.ts'),'var oldName = 1;\nvar otherVar = 2;');
         writeFileSync(join(directory,'src/b.ts'),'console.log(oldName);\nvar newName = 3;');
         writeFileSync(join(directory,'src/lib/c.ts'),'export const oldName = "keep";');
         writeFileSync(join(directory,'data/users.tsv'),'name\tage\tcity\nAlice\t30\tNYC\nBob\t25\tLA\nCarol\t35\tNYC\n');
-        const plans=compile(command);
+        const mcp=workload.startsWith('mcp_');
+        const plans=(mcp?compileMcp:compile)(command);
+        const options=mcp?{cwd:directory,...mcpLimits}:{cwd:directory};
         const started=performance.now();
-        const result=await session.run(plans,{cwd:directory});
+        const result=await session.run(plans,options);
         const elapsed=performance.now()-started;
         assert.equal(result.exitCode,0);
         if(workload==='head_small'||workload==='head_large'){
           assert.equal(result.stderr,'');
           assert.equal(result.stdout,previewRow.repeat(10));
+        }
+        if(mcp){
+          assert.equal(result.stderr,'');
+          assert.equal(result.truncated,false);
+          if(workload==='mcp_host_256k')assert.equal(result.stdout,payload);
+          if(workload==='mcp_wc_lines')assert.equal(result.stdout,'65536 large.txt\n');
+          if(workload.startsWith('mcp_tail_'))assert.equal(result.stdout,previewRow.repeat(19)+finalRow);
         }
         answers[name]=result.stdout;
         if(workload==='rename'){

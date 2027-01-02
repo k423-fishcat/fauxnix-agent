@@ -2587,6 +2587,17 @@ describe.skipIf(!hasPs)(`integration (real ${selectedPowerShell.executable})`, {
     const host = new PowerShellHost(hostFile, () => ({ ...process.env }));
     try {
       await host.ready();
+      // A byte[] must reach the frame encoder intact, not as one PS object per byte.
+      const capture = await host.invoke([
+        'foreach ($buffer in @([FauxnixBoundedStream]::new(2), [IO.MemoryStream]::new())) {',
+        '  $buffer.WriteByte(65); $buffer.WriteByte(66)',
+        '  $bytes = fx-capture-bytes $buffer',
+        '  if ($bytes -isnot [byte[]]) { throw $bytes.GetType().FullName }',
+        '  [Console]::Out.Write([Text.Encoding]::ASCII.GetString($bytes))',
+        '}',
+      ].join('\n'), {}, 30_000);
+      expect(capture.stdout.toString(), capture.stderr.toString()).toBe('ABAB');
+
       const rawScript = [
         "$fx_raw = [Text.Encoding]::UTF8.GetBytes(('你好世界' * 65536))",
         '$fx_rawStream = [Console]::OpenStandardError()',
@@ -2622,13 +2633,15 @@ describe.skipIf(!hasPs)(`integration (real ${selectedPowerShell.executable})`, {
       expect(edges.nativeStderr?.toString('utf8')).toBe('你好世好世界');
       expect(edges).toMatchObject({ stdoutTruncated: true, stderrTruncated: true, truncated: true });
 
-      const next = await host.invoke("[Console]::Out.Write('ok')", {}, 30_000, undefined, {
+      // The second frame begins in the middle of a UTF-8 character.
+      const next = await host.invoke("[Console]::Out.Write(('x' * 65535) + '中')", {}, 30_000, undefined, {
         stdoutMode: 'capture',
-        stdoutLimit: 13,
+        stdoutLimit: 65538,
         stderrMode: 'capture',
         stderrLimit: 13,
       });
-      expect(next.stdout.toString('utf8')).toBe('ok');
+      expect(next.stdout.toString('utf8')).toBe('x'.repeat(65535) + '中');
+      expect(next.truncated).toBe(false);
       expect(next.stderr.length).toBe(0);
     } finally {
       await host.stop();

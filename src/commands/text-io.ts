@@ -8,11 +8,15 @@ import { PS_WRITE_FN, fxTermLine } from './text-output.js';
 /* Shared PS snippets (same shape as files.ts / text-filters.ts)       */
 /* ------------------------------------------------------------------ */
 
+const PS_DECODE_BYTES = [
+  '  try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) }',
+  '  catch { try { return [System.Text.Encoding]::GetEncoding(936).GetString($b) } catch { return [System.Text.Encoding]::ASCII.GetString($b) } }',
+];
+
 const PS_READTEXT_FN = [
   'function fx-read($p) {',
   '  $b = [IO.File]::ReadAllBytes($p)',
-  '  try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) }',
-  '  catch { try { return [System.Text.Encoding]::GetEncoding(936).GetString($b) } catch { return [System.Text.Encoding]::ASCII.GetString($b) } }',
+  ...PS_DECODE_BYTES,
   '}',
 ].join('\n');
 
@@ -133,15 +137,14 @@ function psCollectFiles(
       out.push("$fx_srcs += '-'", "$fx_names += '-'");
       continue;
     }
-    const lit = w.every((p) => p.kind === 'Text' || p.kind === 'SingleQuoted')
-      ? w.map((p) => (p as { text: string }).text).join('')
-      : null;
+    // A quoted directory can still have an unquoted wildcard in the filename.
+    const hasGlob = w.some(p => p.kind === 'Text' && !p.escaped && /[*?]/.test(p.text));
     // glob-aware operand expression (#255): quoted metas stay literal through
     // fx-glob; unmatched literals keep their shell spelling via fx-wclit.
     out.push('foreach ($fx_d in ' + argListExpr([w], globOperandExpr) + ') {');
     out.push('foreach ($fx_g in (fx-glob $fx_d)) {');
     if (dirErr) {
-      const dis = lit !== null && /[*?]/.test(lit) ? '$fx_g' : '$fx_d';
+      const dis = hasGlob ? '$fx_g' : '$fx_d';
       out.push(
         '  if (Test-Path -LiteralPath $fx_g -PathType Container) { ' +
           psErrExpr(dirErr(dis)) +
@@ -159,7 +162,7 @@ function psCollectFiles(
     // glob operands display their expansion; plain operands the text as typed
     out.push(
       '  ' +
-        (lit !== null && /[*?]/.test(lit)
+        (hasGlob
           ? '$fx_names += $fx_g'
           : '$fx_names += (fx-wclit $fx_d)'),
     );
@@ -900,12 +903,27 @@ const wc: Handler = (args) => {
   // GNU: stdin (implicit or `-`) prints the classic 7-wide columns; real
   // file operands use dynamic widths; `-` displays the name '-'.
   const fromFiles = operandWords.some((w) => wordToString(w) !== '-');
-  const charCount = wantM ? '(fx-charcount $fx_txt)' : '$fx_txt.Length';
+  // Keep the row layout for totals, but only emit the requested counters.
+  const lineCount = "    $fx_nl = $fx_txt.Length - $fx_txt.Replace([string][char]10, '').Length";
+  const wordCount = pw ? '(fx-wdcount @(fx-splitlines $fx_txt))' : '0';
+  const charCount = pm ? '(fx-charcount $fx_txt)' : '0';
+  const row = '    $fx_rows += ,@(' +
+    [pl ? '$fx_nl' : '0', wordCount, pc ? '$fx_bc' : '0', charCount, '$fx_names[$fx_k]'].join(', ') + ')';
 
   return [
     PS_GLOB_FN,
-    PS_READTEXT_FN,
-    PS_SPLITLINES_FN,
+    ...(bytesOnly ? [] : ['function fx-decode($b) {', ...PS_DECODE_BYTES, '}']),
+    ...(pw ? [
+      PS_SPLITLINES_FN,
+      'function fx-wdcount($ls) {',
+      '  $t = 0',
+      '  foreach ($fx_l in $ls) {',
+      '    $fx_x = $fx_l.Trim()',
+      "    if ($fx_x -ne '') { $t += @($fx_x -split '\\s+').Count }",
+      '  }',
+      '  return $t',
+      '}',
+    ] : []),
     STDIN_ITEMS,
     PS_STDINRAW_FN,
     ...(wantM ? [
@@ -923,38 +941,29 @@ const wc: Handler = (args) => {
       (g) => sErr('wc', g, 'No such file or directory'),
       (g) => sErr('wc', g, 'Is a directory'),
     ),
-    'function fx-wdcount($ls) {',
-    '  $t = 0',
-    '  foreach ($fx_l in $ls) {',
-    '    $fx_x = $fx_l.Trim()',
-    "    if ($fx_x -ne '') { $t += @($fx_x -split '\\s+').Count }",
-    '  }',
-    '  return $t',
-    '}',
     'function fx-digits($n) { return ([string]$n).Length }',
     '$fx_rows = @()',
     'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
     '  $fx_g = $fx_srcs[$fx_k]',
     "  if ($fx_g -eq '-') {",
-    '    # stdin — single raw item keeps a printf-style tail exact for bytes,',
-    '    # but the LINE count treats the last line as terminated (bash mental',
-    '    # model: `find | wc -l` counts result rows)',
     '    $fx_txt = fx-stdinraw $fx_items',
-    "    $fx_nl = [regex]::Matches($fx_txt, '\\n').Count",
-    "    if ($fx_txt -ne '' -and -not $fx_txt.EndsWith([string][char]10)) { $fx_nl = $fx_nl + 1 }",
-    '    $fx_ww = fx-wdcount @(fx-splitlines $fx_txt)',
-    '    $fx_bc = [System.Text.Encoding]::UTF8.GetByteCount($fx_txt)',
-    '    $fx_rows += ,@($fx_nl, $fx_ww, $fx_bc, ' + charCount + ', $fx_names[$fx_k])',
+    ...(pl ? [
+      lineCount,
+      // Only stdin counts an unterminated final row.
+      "    if ($fx_txt -ne '' -and -not $fx_txt.EndsWith([string][char]10)) { $fx_nl++ }",
+    ] : []),
+    ...(pc ? ['    $fx_bc = [System.Text.Encoding]::UTF8.GetByteCount($fx_txt)'] : []),
+    row,
     '  } else {',
     ...(bytesOnly ? [
       '    $fx_rows += ,@(0, 0, [IO.FileInfo]::new($fx_g).Length, 0, $fx_names[$fx_k])',
     ] : [
-      '    $fx_txt = fx-read $fx_g',
-      '    $fx_txt2 = $fx_txt.Replace([string][char]13 + [string][char]10, [string][char]10)',
-      "    $fx_nl = [regex]::Matches($fx_txt2, '\\n').Count",
-      '    $fx_bytes = [IO.File]::ReadAllBytes($fx_g).Length',
-      '    $fx_ww = fx-wdcount @(fx-splitlines $fx_txt)',
-      '    $fx_rows += ,@($fx_nl, $fx_ww, $fx_bytes, ' + charCount + ', $fx_names[$fx_k])',
+      '    $fx_bytes = [IO.File]::ReadAllBytes($fx_g)',
+      ...(pc ? ['    $fx_bc = $fx_bytes.Length'] : []),
+      '    $fx_txt = fx-decode $fx_bytes',
+      '    $fx_bytes = $null',
+      ...(pl ? [lineCount] : []),
+      row,
     ]),
     '  }',
     '}',

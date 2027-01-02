@@ -47,6 +47,12 @@ describe('quote-aware glob operands (#255)', () => {
     expect(bodyOf('rg needle /d/src/{a,b}.ts')).toContain("'D:/src/a.ts', 'D:/src/b.ts'");
   });
 
+  it('normalizes only the leading mount and keeps glob quoting intact', () => {
+    expect(bodyOf('wc -c /d/src/as*.ts')).toContain("'D:\\src\\as*.ts'");
+    expect(bodyOf('cat "/d/my dir"/f\\*?.ts')).toContain("'D:\\my dir\\f`*?.ts'");
+    expect(bodyOf('cat dir/d/*.ts')).toContain("'dir/d/*.ts'");
+  });
+
   it('keeps quoted glob characters literal via wildcard escaping', () => {
     expect(bodyOf("rm 'a*b'")).toContain("'a`*b'");
     expect(bodyOf('rm a\\*b')).toContain("'a`*b'");
