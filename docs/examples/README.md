@@ -5,7 +5,8 @@ Build once with `npm ci` in a [local checkout](../../README.md#start-from-source
 | Client | Run in the checkout | Default configuration |
 | --- | --- | --- |
 | Codex | `node dist/index.js install --codex` | `~/.codex/config.toml` |
-| Claude Code | `node dist/index.js install --claude` | `~/.claude.json` |
+| Claude Code (CLI and local Code tab) | `node dist/index.js install --claude` | `~/.claude.json` |
+| Claude Desktop (Chat) | `node dist/index.js install --claude-desktop` | `%APPDATA%\Claude\claude_desktop_config.json` |
 | OpenCode | `node dist/index.js install --opencode` | `~/.config/opencode/opencode.json` |
 | Kimi Code | `node dist/index.js install --kimi` | `~/.kimi-code/mcp.json` |
 | Qwen Code | `node dist/index.js install --qwen` | `~/.qwen/settings.json` |
@@ -14,9 +15,26 @@ Build once with `npm ci` in a [local checkout](../../README.md#start-from-source
 
 For dsh, the installer looks for existing web and headless profile patches first. If another tool generates your configuration, update its source rather than editing the generated file.
 
-OpenCode upgrades keep settings such as `enabled`, `environment` and `timeout`. Run `install --claude-shell` or `install --claude-shell-off` separately from MCP setup. Adding `--help` prints usage without changing the launcher.
+OpenCode upgrades keep settings such as `enabled`, `environment` and `timeout`.
 
 Restart the client. Use `node dist/index.js doctor` to inspect the installation. If you move the checkout or change Node installations, check the saved paths.
+
+## Claude Code and desktop Chat
+
+Use `--claude` for the [CLI and local Code tab](https://code.claude.com/docs/en/desktop). They share a user configuration file. If you set `CLAUDE_CONFIG_DIR`, run the installer with the same setting so it writes `.claude.json` in that directory.
+
+[Desktop Chat](https://modelcontextprotocol.io/docs/develop/connect-local-servers) uses a separate file. Fully quit Claude Desktop before editing it. If the [Windows MSIX profile](https://github.com/anthropics/claude-code/issues/26073) exists at `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude`, the installer and `doctor` use that folder instead of `%APPDATA%\Claude`.
+
+To configure both files at once:
+
+```powershell
+node dist/index.js install --claude --claude-desktop
+node dist/index.js doctor
+```
+
+Reopen Claude Desktop and start a new CLI session. Run `/mcp` in Claude Code to check that `fauxnix` is connected. In Chat, ask Claude to call `fauxnix_session` with `{"action":"status"}`.
+
+MCP setup does not require the experimental shell launcher. Run `install --claude-shell` or `install --claude-shell-off` separately. Adding `--help` prints usage without changing the launcher.
 
 ## Keep two installations
 

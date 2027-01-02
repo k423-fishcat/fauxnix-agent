@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { inspectDsh } from './dsh-config.js';
 import {
   antigravityConfigPath,
+  claudeDesktopConfigPath,
   claudeUserConfigPath,
   codexConfigPath,
   fauxnixServerNames,
@@ -33,7 +34,7 @@ export type InstallReport = {
   ok: boolean;
 };
 
-export const INSTALL_FLAGS = ['claude', 'codex', 'opencode', 'kimi', 'qwen', 'antigravity', 'agy', 'dsh'] as const;
+export const INSTALL_FLAGS = ['claude', 'claude-desktop', 'codex', 'opencode', 'kimi', 'qwen', 'antigravity', 'agy', 'dsh'] as const;
 export const INSTALL_USAGE = 'fauxnix install ' + INSTALL_FLAGS.map(name => '--' + name).join('|');
 export type HarnessName = (typeof INSTALL_FLAGS)[number];
 
@@ -114,13 +115,19 @@ function isHarness(s: string): s is HarnessName {
 }
 
 function installUsageLines(): string[] {
-  return ['Usage:', '  ' + INSTALL_USAGE, '  fauxnix install --claude-shell|--claude-shell-off'];
+  return [
+    'Usage:', '  ' + INSTALL_USAGE, '  fauxnix install --claude-shell|--claude-shell-off',
+    '  --claude          Claude Code CLI and local desktop Code sessions',
+    '  --claude-desktop  Claude Desktop Chat (can be combined with --claude)',
+  ];
 }
 
 function installHarness(name: HarnessName, ctx: Ctx, launch: McpLaunchTuple): One {
   switch (name) {
     case 'claude':
       return patchMcpServers(claudeUserConfigPath(ctx.home, ctx.env), 'claude', launch);
+    case 'claude-desktop':
+      return patchMcpServers(claudeDesktopConfigPath(ctx.home, ctx.env), name, launch);
     case 'codex':
       return patchCodex(codexConfigPath(ctx.home, ctx.env), launch);
     case 'opencode':
@@ -205,17 +212,17 @@ function patchMcpServers(path: string, harness: HarnessName, launch: McpLaunchTu
   if (!isServerMap(data.mcpServers)) data.mcpServers = {};
   const servers = data.mcpServers as Record<string, unknown>;
   const current = servers.fauxnix;
-  if (harness === 'antigravity') {
+  if (harness === 'antigravity' || harness === 'claude-desktop') {
     const hits = recognizedHits(servers, { ok: true, value: launch });
     if (hits.length > 1 || (hits[0]?.cfg as { disabled?: boolean })?.disabled) {
-      return { ok: false, line: `antigravity: duplicate or disabled fauxnix entry in ${path} — not modified` };
+      return { ok: false, line: `${harness}: duplicate or disabled fauxnix entry in ${path} — not modified` };
     }
     if (hits[0] && hits[0].name !== 'fauxnix') {
       const ok = sameMcpLaunchTuple(hits[0].cfg, launch);
-      return { ok, line: `antigravity: ${ok ? 'configured' : 'check launcher'} under ${hits[0].name} (${path}) — not modified` };
+      return { ok, line: `${harness}: ${ok ? 'configured' : 'check launcher'} under ${hits[0].name} (${path}) — not modified` };
     }
     if (current != null && !sameMcpLaunchTuple(current, launch) && !isLegacyFauxnixCommand(current)) {
-      return { ok: false, line: `antigravity: custom launcher in ${path} — not modified` };
+      return { ok: false, line: `${harness}: custom launcher in ${path} — not modified` };
     }
   }
   if (current != null && !isServerMap(current)) {

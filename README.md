@@ -30,12 +30,14 @@ node dist/index.js 'printf "hello\n" | head -1'
 
 ## Connect an agent
 
-For Codex, run the installer from the checkout, then restart the client:
+Run the installer and `doctor` from the checkout, then restart your client. For example, for Codex:
 
 ```powershell
 node dist/index.js install --codex
 node dist/index.js doctor
 ```
+
+For **Claude Code**, replace `--codex` with `--claude`. This covers the CLI and local sessions in the desktop app's Code tab. Add `--claude-desktop` to include desktop Chat. See [Claude setup and verification](docs/examples/README.md#claude-code-and-desktop-chat).
 
 The installer writes an absolute Node path and the path to this checkout's `dist/index.js`. Keep the directory in place. If another installation already provides an MCP server named `fauxnix`, [use a separate name](docs/examples/README.md#keep-two-installations) to try both. For other clients see the [setup guide](docs/examples/README.md).
 
@@ -60,7 +62,7 @@ The installer writes an absolute Node path and the path to this checkout's `dist
 
 ## Development and origin
 
-This checkout is **v2.4.0**. **110 translated commands · 2,148 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
+This checkout is **v2.4.0**. **110 translated commands · 2,156 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
 
 Compare two built checkouts with `node scripts/benchmark-runtime-workloads.mjs D:/baseline .`. The benchmark checks output and times warm sessions, including a 256 KiB host response, `wc -l` on 8 MiB and `tail -20` on 1 MiB and 8 MiB logs. Timings exclude startup, translation and MCP transport.
 

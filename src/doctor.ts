@@ -82,6 +82,7 @@ export async function collectDoctorReport(opts: DoctorOptions = {}): Promise<Doc
   lines.push('');
 
   const claude = detectClaude(home, cwd, env, launch);
+  const desktop = detectJsonServer(claudeDesktopConfigPath(home, env), 'claude-desktop', launch);
   const codex = detectCodex(home, env, launch);
   const opencode = detectOpenCode(home, env, launch);
   const qwen = detectQwen(home, launch);
@@ -92,8 +93,9 @@ export async function collectDoctorReport(opts: DoctorOptions = {}): Promise<Doc
   const facade = detectFacade(env);
   // Absence ("not detected", experimental facade not installed) is not a
   // failure. A config or launcher that is present but wrong is.
-  const harnessProblem = !dsh.ok || [claude, codex, opencode, qwen, kimi, agy, facade].some(harnessTextIsProblem);
+  const harnessProblem = !dsh.ok || [claude, desktop, codex, opencode, qwen, kimi, agy, facade].some(harnessTextIsProblem);
   lines.push(field('claude', claude));
+  lines.push(field('claude-desktop', desktop));
   lines.push(field('codex', codex));
   lines.push(field('opencode', opencode));
   lines.push(field('qwen', qwen));
@@ -299,7 +301,7 @@ function detectClaude(home: string, cwd: string, env: NodeJS.ProcessEnv, launch:
     return `found ${userPath} (unreadable JSON) — see README`;
   }
   if (userExists) {
-    return `found ${userPath}, fauxnix MCP not listed — run: claude mcp add fauxnix -- fauxnix mcp`;
+    return `found ${userPath}, fauxnix MCP not listed — run: fauxnix install --claude`;
   }
   return `found ${projectPath}, fauxnix MCP not listed — see README`;
 }
@@ -318,6 +320,15 @@ export function claudeUserConfigPath(home: string, env: NodeJS.ProcessEnv): stri
   const dir = env.CLAUDE_CONFIG_DIR?.trim();
   if (dir) return join(dir, '.claude.json');
   return join(home, '.claude.json');
+}
+
+export function claudeDesktopConfigPath(home: string, env: NodeJS.ProcessEnv): string {
+  const roaming = env.APPDATA?.trim() || join(home, 'AppData', 'Roaming');
+  const local = env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+  const file = 'claude_desktop_config.json';
+  // MSIX virtualizes Roaming. Never create a package directory for a classic install.
+  const msix = join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude');
+  return join(existsSync(msix) ? msix : join(roaming, 'Claude'), file);
 }
 
 export function codexConfigPath(home: string, env: NodeJS.ProcessEnv): string {
@@ -476,7 +487,7 @@ export function antigravityConfigPath(home: string): string {
 }
 
 function detectJsonServer(
-  path: string, harness: 'kimi' | 'antigravity', launch: LaunchResolution,
+  path: string, harness: 'kimi' | 'antigravity' | 'claude-desktop', launch: LaunchResolution,
   hint = 'run: fauxnix install --' + harness,
 ): string {
   if (!existsSync(path)) return 'not detected — see README';
@@ -497,11 +508,12 @@ function detectJsonServer(
   }
   const map = servers as Record<string, unknown>;
   const hits = recognizedHits(map, launch);
-  if (harness === 'antigravity' && hits.length > 1) {
+  if (harness !== 'kimi' && hits.length > 1) {
     return `found ${path}, additional fauxnix MCP entries — keep one launcher`;
   }
-  if (harness === 'antigravity' && (hits[0]?.cfg as { disabled?: boolean })?.disabled) {
-    return `found ${path}, fauxnix MCP disabled — enable it in Antigravity`;
+  if (harness !== 'kimi' && (hits[0]?.cfg as { disabled?: boolean })?.disabled) {
+    const client = harness === 'antigravity' ? 'Antigravity' : 'Claude Desktop';
+    return `found ${path}, fauxnix MCP disabled — enable it in ${client}`;
   }
   if (launch.ok && sameMcpLaunchTuple(map.fauxnix, launch.value)) {
     return `fauxnix MCP configured with an absolute launcher (${path})`;

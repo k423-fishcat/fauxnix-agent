@@ -29,7 +29,9 @@ node dist/index.js install --codex
 node dist/index.js doctor
 ```
 
-重启 Codex 后使用。安装器记录绝对路径，请保留这个目录。若已有同名 MCP 服务，可以[先用独立名称试用](docs/examples/README.md#keep-two-installations)。本分支从 GitHub 源码安装，npm 上的 `fauxnix-cli` 是上游版本。
+使用 **Claude Code** 时，把上面的 `--codex` 换成 `--claude`。命令行和桌面端 Code 标签页的本地会话共用这份配置。若还要接入桌面端 Chat，再加上 `--claude-desktop`。运行 `doctor` 检查配置后，重启客户端，按[接入示例](docs/examples/README.md#claude-code-and-desktop-chat)验证。
+
+安装器记录绝对路径，请保留这个目录。若已有同名 MCP 服务，可以[先用独立名称试用](docs/examples/README.md#keep-two-installations)。本分支从 GitHub 源码安装，npm 上的 `fauxnix-cli` 是上游版本。
 
 ## 给 Agent 的调用规则
 
