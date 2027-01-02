@@ -1168,7 +1168,7 @@ export function translateSimple(
         // Builtins stay byte-identical. A bash function does not override
         // them: wrapping every handler with the original argv breaks
         // normalized-option equality (head -qn2 vs head -q -n2).
-        body = handler(cmd.args, { position, hasStdin, translationMode: translation.mode });
+        body = handler(cmd.args, { position, hasStdin, stdinFile: hasStdin && feedsFile(cmd), translationMode: translation.mode });
       } else {
         // passthrough: native command (git, node, npm, python, cargo, ...)
         // via fx-native (Win32 command line + Process). `& name @array` on
@@ -1662,8 +1662,8 @@ function translateListInline(
 ): string {
   const chunks: string[] = [];
   list.segments.forEach((seg, i) => {
-    const { defs, call } = translatePipelineBody(seg.pipeline, translation);
-    const body = (defs ? defs + '\n' : '') + call;
+    const parts = translatePipelineBody(seg.pipeline, translation, true);
+    const body = withShellRedirects(seg.pipeline.commands, parts);
     if (i === 0) {
       chunks.push(body);
       return;
@@ -2075,10 +2075,94 @@ function stdinTarget(c: ShellCommand): string | null {
   return t;
 }
 
-function stdinReadExpr(target: string): string {
+// These handlers must see file bytes before any UTF-8/GBK conversion.
+function feedsFile(c: ShellCommand): boolean {
+  return c.kind === 'SimpleCommand' && !!c.name && c.redirects.some(r => r.op === '<') &&
+    ['wc', 'head', 'tail'].includes(literalOfWord(c.name) ?? '');
+}
+
+function stdinSource(c: ShellCommand, path: string): string {
+  return 'fx-readlines ' + path + (feedsFile(c) ? ' $true' : '');
+}
+
+function stdinReadExpr(c: ShellCommand, target: string): string {
   const n = normalizeLiteralPath(target);
   if (n === 'NUL') return '@()';
-  return '@(fx-readlines ' + pathExpr(n) + ')';
+  return '@(' + stdinSource(c, pathExpr(n)) + ')';
+}
+
+/** Resolve scalar expansions in the active shell, not in the server's environment. */
+function redirectPath(r: Redirect): string {
+  function part(p: WordPart, quoted: boolean): string {
+    if (p.kind === 'Text' || p.kind === 'SingleQuoted') return psStr(p.text);
+    if (p.kind === 'DoubleQuoted') return p.parts.map(q => part(q, true)).join(' + ') || "''";
+    if (p.kind !== 'Var' || p.index !== undefined || p.param || p.length || p.replace ||
+        p.strip || p.slice || p.casemap || p.name === '@' || p.name === '*') {
+      throw new FauxnixParseError('fauxnix: complex redirect target; assign the path to a scalar and use "$file" instead');
+    }
+    const value = isSpecialShellVar(p.name) ? varExpr(p.name) : 'fx-scalar0 ' + psStr(p.name);
+    return '(fx-rvar (' + value + ') ' + psStr(p.name) + (quoted ? ' $true)' : ' $false)');
+  }
+  const expr = r.targetWord ? r.targetWord.map(p => part(p, false)).join(' + ') : psStr(r.target);
+  return '(fx-rpath (' + expr + '))';
+}
+
+/** The executor cannot open a branch's files in advance or see loop-local
+ * variables. Bind those descriptors in the command's own scope, in order. */
+function withShellRedirects(commands: ShellCommand[], { defs, call }: PipelineParts): string {
+  const setup: string[] = [];
+  let feed = '';
+  let redirectOut = false;
+  for (const [i, command] of commands.entries()) {
+    for (const r of command.redirects) {
+      if (r.op === '<' || r.op === '<<') {
+        if (r.op === '<<' && command.redirects.some(other => other.op === '<')) {
+          throw new FauxnixParseError('fauxnix: combining < file with a heredoc is not supported; use one stdin source');
+        }
+        const source = r.op === '<' ? stdinSource(command, redirectPath(r)) : heredocBodyExpr(r);
+        setup.push('$fx_rin' + i + ' = @(' + source + ')');
+        if (i === 0) feed = '$fx_rin0 | ';
+        continue;
+      }
+      // Earlier stages already implement their own stderr routing.
+      if (i !== commands.length - 1) continue;
+      if (r.op === '2>&1') {
+        setup.push('[Console]::SetError([Console]::Out)');
+      } else if (r.op === '1>&2') {
+        setup.push('[Console]::SetOut([Console]::Error)');
+        redirectOut = true;
+      } else {
+        setup.push('$fx_rw = fx-ropen ' + redirectPath(r) + (r.op.endsWith('>>') ? ' $true' : ' $false') + ' $fx_files');
+        if (isStdoutFileRedirect(r.op)) {
+          setup.push('[Console]::SetOut($fx_rw)');
+          redirectOut = true;
+        }
+        if (r.op.startsWith('2') || r.op.startsWith('&')) setup.push('[Console]::SetError($fx_rw)');
+      }
+    }
+  }
+  const prefix = defs ? defs + '\n' : '';
+  if (!setup.length) return prefix + call;
+  // Exact writers go through Console; line objects need the same destination.
+  const invoke = call.startsWith('(& {') ? call.slice(1, -1) : call;
+  return [
+    '& {',
+    '$fx_ro = [Console]::Out; $fx_re = [Console]::Error; $fx_rc = $script:fx_csub',
+    '$fx_files = [Collections.Generic.List[IO.TextWriter]]::new()',
+    'try {',
+    ...setup,
+    ...(redirectOut ? ['$script:fx_csub = $false', '$fx_sink = [Console]::Out'] : []),
+    prefix + feed + invoke + (redirectOut ? ' | ForEach-Object { $fx_sink.WriteLine([string]$_) }' : ''),
+    '} catch {',
+    "  if ($_.Exception.Message -eq 'FAUXNIX_RETURN') { throw }",
+    "  [Console]::Error.WriteLine('bash: ' + $_.Exception.Message)",
+    '  $script:fx_exit = 1',
+    '} finally {',
+    '  [Console]::SetOut($fx_ro); [Console]::SetError($fx_re); $script:fx_csub = $fx_rc',
+    '  foreach ($fx_file in $fx_files) { $fx_file.Dispose() }',
+    '}',
+    '}',
+  ].join('\n');
 }
 
 /** `>` `>>` `&>` `&>>` — Node last-stage apply cannot honor these on earlier stages. */
@@ -2387,7 +2471,7 @@ function translateLoopControl(c: SimpleCommand, inPipeline: boolean): string {
 
 export function translatePipelineBody(p: {
   commands: ShellCommand[];
-}, translation: TranslationContext = EXECUTE_TRANSLATION): PipelineParts {
+}, translation: TranslationContext = EXECUTE_TRANSLATION, preparedInputs = false): PipelineParts {
   if (translation.mode === 'pure') {
     for (const command of p.commands) assertPureShellCommand(command);
   }
@@ -2458,7 +2542,9 @@ export function translatePipelineBody(p: {
     // their stream into the redirected stage.
     const seq: string[] = ['    $fx_cur = @($input)'];
     for (let i = 0; i < names.length; i++) {
-      if (stageStdin[i] && i > 0) seq.push('    $fx_cur = ' + stdinReadExpr(stageStdin[i]!));
+      if (stageStdin[i] !== null && i > 0) {
+        seq.push('    $fx_cur = ' + (preparedInputs ? '$fx_rin' + i : stdinReadExpr(p.commands[i], stageStdin[i]!)));
+      }
       if (i === names.length - 1) seq.push('    $fx_cur | ' + names[i]);
       else seq.push('    $fx_cur = @($fx_cur | ' + names[i] + ')');
     }
@@ -2495,7 +2581,7 @@ export interface SegmentPlan {
   /** Bind file-backed scripts after earlier segments have committed their cwd. */
   bodyForCwd?: (cwd: string) => string;
   /** Optional read-only shortcut; undefined output requests the normal host path. */
-  preview?: (cwd: string) => Promise<string | undefined>;
+  preview?: (cwd: string, stopped?: () => boolean) => Promise<string | undefined>;
   op: ';' | '&&' | '||';
   /** Spawn-mode wrapScript (`translate` output for a one-shot PowerShell process). */
   script: string;
@@ -2621,7 +2707,8 @@ export function translateCommandList(
         'fauxnix: combining < file with a heredoc is not supported; use one stdin source',
       );
     }
-    const { defs, call } = translatePipelineBody(seg.pipeline, translation);
+    const dynamic = redirects.some(r => r.targetWord);
+    const { defs, call } = translatePipelineBody(seg.pipeline, translation, dynamic);
     if (seg.background && cmds.some((c) => c.kind === 'Function')) {
       throw new FauxnixParseError(
         'fauxnix: defining a function in the background is not supported; define it in the foreground',
@@ -2637,6 +2724,10 @@ export function translateCommandList(
         'fauxnix: output redirection with & is not supported yet (PS 5.1 encodings would diverge from bash-written files); use a foreground run or wait for redirect encoding parity',
       );
     }
+    if (dynamic) {
+      const body = withShellRedirects(cmds, { defs, call });
+      return { op: seg.op, script: wrapScript(body), body, redirects: [], outputRedirects: [], stdinRedirects: [] };
+    }
     let body = defs ? defs + '\n' + call : call;
     // First-stage `< file` feeds stage zero via FAUXNIX_STDIN_FILE.
     // Later-stage `<` is owned inside the pipeline body, not this wrapper.
@@ -2646,7 +2737,7 @@ export function translateCommandList(
       const pipeCall = call.startsWith('(& {') ? call.slice(1, -1) : call;
       body =
         (defs ? defs + '\n' : '') +
-        'if ($env:FAUXNIX_STDIN_FILE) { fx-readlines $env:FAUXNIX_STDIN_FILE | ' +
+        'if ($env:FAUXNIX_STDIN_FILE) { ' + stdinSource(cmds[0], '$env:FAUXNIX_STDIN_FILE') + ' | ' +
         pipeCall +
         ' } else { ' +
         call +
@@ -2726,6 +2817,9 @@ export function translateCommandList(
 }
 
 const WRAP_HELPER_ORDER = [
+  'fx-rvar',
+  'fx-rpath',
+  'fx-ropen',
   'fx-readlines',
   'fx-csub',
   'fx-svenc',
@@ -2753,6 +2847,7 @@ const WRAP_HELPER_ORDER = [
   'fx-slice',
   'fx-winargv',
   'fx-cmdargv',
+  'fx-pump',
   'fx-native',
   'fx-posix',
   'fx-varsnap',
@@ -2768,6 +2863,9 @@ const WRAP_HELPER_ORDER = [
 type WrapHelper = (typeof WRAP_HELPER_ORDER)[number];
 
 const WRAP_HELPER_DEPS: Record<WrapHelper, WrapHelper[]> = {
+  'fx-rvar': [],
+  'fx-rpath': [],
+  'fx-ropen': [],
   'fx-readlines': [],
   'fx-csub': [],
   'fx-svenc': [],
@@ -2777,7 +2875,7 @@ const WRAP_HELPER_DEPS: Record<WrapHelper, WrapHelper[]> = {
   'fx-posget': ['fx-posload'],
   'fx-posshift': ['fx-posload', 'fx-posset'],
   'fx-arrload': ['fx-scalar0', 'fx-svdec'],
-  'fx-scalar0': ['fx-svdec'],
+  'fx-scalar0': ['fx-svdec', 'fx-posix'],
   'fx-ifs1': ['fx-scalar0'],
   'fx-arrdrop': [],
   'fx-arrhas': [],
@@ -2795,7 +2893,8 @@ const WRAP_HELPER_DEPS: Record<WrapHelper, WrapHelper[]> = {
   'fx-slice': [],
   'fx-winargv': [],
   'fx-cmdargv': ['fx-winargv'],
-  'fx-native': ['fx-cmdargv'],
+  'fx-pump': [],
+  'fx-native': ['fx-cmdargv', 'fx-pump'],
   'fx-posix': [],
   'fx-varsnap': ['fx-arrpackget'],
   'fx-varset': ['fx-arrdrop', 'fx-svenc'],
@@ -2814,6 +2913,7 @@ function wrapHelpersNeeded(body: string): Set<WrapHelper> {
   let m: RegExpExecArray | null;
   while ((m = defRe.exec(body))) defined.add(m[1]);
   const seeds: WrapHelper[] = [];
+  if (body.includes('[FauxnixTextPump]::')) seeds.push('fx-pump');
   const callRe = /\b(fx-[A-Za-z0-9]+)\b/g;
   while ((m = callRe.exec(body))) {
     const n = m[1];
@@ -2918,18 +3018,45 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       ? wrapCwdPreamble()
       : [...wrapEncodingPreamble(), ...wrapCwdPreamble()];
   const helpers: Record<WrapHelper, string[]> = {
+    'fx-rvar': [
+      'function fx-rvar($value, $name, $quoted) {',
+      "  if ($null -eq $value -or (!$quoted -and ([string]$value -match '\\s|^$'))) { throw ('$' + $name + ': ambiguous redirect') }",
+      '  return [string]$value',
+      '}',
+    ],
+    'fx-rpath': [
+      'function fx-rpath([string]$p) {',
+      "  if (!$p.Length) { throw 'ambiguous redirect' }",
+      "  if ($p -ceq '/dev/null' -or $p -match '(^|[\\\\/])NUL$') { return 'NUL' }",
+      "  if ($p -cmatch '^/tmp(/|$)') { $p = $env:TEMP + $p.Substring(4) }",
+      "  elseif ($p -match '^/([a-z])(/|$)') { $p = $Matches[1] + ':/' + $p.Substring($Matches[0].Length) }",
+      '  return [IO.Path]::Combine($PWD.ProviderPath, $p)',
+      '}',
+    ],
+    'fx-ropen': [
+      'function fx-ropen($path, $append, $files) {',
+      "  if ($path -eq 'NUL') { return [IO.TextWriter]::Null }",
+      '  $mode = if ($append) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }',
+      '  $file = [IO.File]::Open($path, $mode, [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))',
+      '  $writer = [IO.StreamWriter]::new($file, [Text.UTF8Encoding]::new($false))',
+      '  $files.Add($writer)',
+      '  $writer.NewLine = [string][char]10',
+      '  return [IO.TextWriter]::Synchronized($writer)',
+      '}',
+    ],
     'fx-readlines': [
-      'function fx-readlines($p) {',
+      'function fx-readlines($p, $asFile) {',
+      "  if ($p -eq 'NUL') { return }",
+      '  if ($asFile) {',
+      "    if (![IO.File]::Exists($p)) { throw ($p + ': No such file or directory') }",
+      '    return $p',
+      '  }',
       '  $b = [IO.File]::ReadAllBytes($p)',
-      '  $t = $null',
-      '  try { $t = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) } catch {}',
-      "  if ($null -eq $t) { try { $t = [System.Text.Encoding]::GetEncoding(936).GetString($b) } catch { $t = [System.Text.Encoding]::ASCII.GetString($b) } }",
-      '  $t = $t -replace "`r`n", "`n"',
-      '  $t = $t -replace "`r", "`n"',
-      '  $parts = @($t.Split("`n"))',
-      "  if ($parts.Count -eq 1 -and $parts[0] -eq '') { return @() }",
-      "  if ($parts[$parts.Count - 1] -eq '') { $parts = $parts[0..($parts.Count - 2)] }",
-      '  return $parts',
+      // One payload preserves CRLF, blank lines and unterminated tails. Line
+      // consumers split it themselves, just as they do for heredocs.
+      '  if (!$b.Length) { return }',
+      '  try { return [Text.UTF8Encoding]::new($false, $true).GetString($b) }',
+      '  catch { return [Text.Encoding]::GetEncoding(936).GetString($b) }',
       '}',
     ],
     'fx-csub': [
@@ -3401,7 +3528,7 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       '  return (fx-winargv $argv $true)',
       '}',
     ],
-    'fx-native': [
+    'fx-pump': [
       "if (-not ('FauxnixTextPump' -as [type])) {",
       "  Add-Type -TypeDefinition @'",
       'using System;',
@@ -3410,6 +3537,16 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       'using System.Threading.Tasks;',
       'using System.Runtime.InteropServices;',
       'public static class FauxnixTextPump {',
+      '  public static long[] CountLines(Stream stream) {',
+      '    byte[] buffer = new byte[65536];',
+      '    long lines = 0, size = 0;',
+      '    int n;',
+      '    while ((n = stream.Read(buffer, 0, buffer.Length)) > 0) {',
+      '      size += n;',
+      '      for (int i = 0; i < n; i++) if (buffer[i] == 10) lines++;',
+      '    }',
+      '    return new long[] { lines, size };',
+      '  }',
       // Give the child a single inheritable handle for 1 and 2. Draining two
       // separate pipes and joining them later would reorder interleaved writes.
       // The host serializes launches; restore its handles before pumping stdin.
@@ -3443,6 +3580,8 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       '}',
       "'@",
       '}',
+    ],
+    'fx-native': [
       'function fx-native($name, $argv, $term) {',
       '  if ($null -eq $argv) { $argv = @() } else { $argv = [object[]]@($argv) }',
       '  $app = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1',
@@ -3540,8 +3679,15 @@ export function wrapScript(body: string, opts: WrapScriptOptions = {}): string {
       '    if ($fx_nitems.Count -eq 1) { $fx_nraw = [string]$fx_nitems[0] }',
       '    elseif ($fx_nitems.Count -gt 1) { $fx_nraw = (($fx_nitems -join [string][char]10) + [string][char]10) }',
       '    $fx_nbytes = $enc.GetBytes($fx_nraw)',
-      '    if ($fx_nbytes.Length -gt 0) { $p.StandardInput.BaseStream.Write($fx_nbytes, 0, $fx_nbytes.Length) }',
-      '    $p.StandardInput.Close()',
+      // An early reader (rg -m 1) can break the pipe on write or final flush.
+      // Only ERROR_BROKEN_PIPE lets the child decide the status below.
+      '    try {',
+      '      try {',
+      '        if ($fx_nbytes.Length -gt 0) { $p.StandardInput.BaseStream.Write($fx_nbytes, 0, $fx_nbytes.Length) }',
+      '      } finally { $p.StandardInput.Close() }',
+      '    } catch [IO.IOException] {',
+      '      if ($_.Exception.GetBaseException().HResult -ne 0x8007006D) { throw }',
+      '    }',
       '    if (-not $fx_merge) { [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask)) }',
       '    [void]$p.WaitForExit()',
       '    if ($fx_merge) {',

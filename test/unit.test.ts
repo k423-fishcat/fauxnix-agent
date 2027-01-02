@@ -1103,7 +1103,7 @@ describe('translator', () => {
 
   it('feeds stdin for < redirects', () => {
     const plan = translateCommandList(parse('wc -l < f.txt'))[0];
-    expect(plan.script).toContain('fx-readlines $env:FAUXNIX_STDIN_FILE |');
+    expect(plan.script).toContain('fx-readlines $env:FAUXNIX_STDIN_FILE $true |');
     expect(plan.stdinRedirects).toEqual([{ op: '<', target: 'f.txt' }]);
   });
 
@@ -1500,11 +1500,11 @@ describe('bounded output flags (#130)', () => {
   it('head --bytes=-N uses length + negative count (not Min/clamp-to-0 first)', () => {
     const body = bodyOf('head --bytes=-1 fruits.txt');
     expect(body).toContain('$fx_count = [int](-1)');
-    expect(body).toContain('$fx_txt.Length + $fx_count');
+    expect(body).toContain('$fx_bytes.Length + $fx_count');
     expect(body).toMatch(/if \(\$fx_count -lt 0\)/);
     // old bug: Min(-N, length) then clamp $fx_len to 0 → empty output
     expect(body).not.toMatch(
-      /\$fx_len = \[math\]::Min\(\$fx_count, \$fx_txt\.Length\)\s+if \(\$fx_len -lt 0\) \{ \$fx_len = 0 \}/,
+      /\$fx_len = \[math\]::Min\(\$fx_count, \$fx_bytes\.Length\)\s+if \(\$fx_len -lt 0\) \{ \$fx_len = 0 \}/,
     );
   });
 
@@ -1882,7 +1882,7 @@ describe('CommandSpec text-io leftovers (#143)', () => {
     expect(bodyOf('tail --bytes=2147483647 f')).toContain(
       '$fx_count = [int](2147483647)',
     );
-    expect(bodyOf('tail -c -2 f')).toContain('$fx_txt.Length - $fx_count');
+    expect(bodyOf('tail -c -2 f')).toContain('$fx_bytes.Length - $fx_count');
     expect(bodyOf('tail -c +2 f')).toContain('$fx_st = $fx_count - 1');
 
     const mixed = bodyOf('tail --bytes=1 --lines=2 f');

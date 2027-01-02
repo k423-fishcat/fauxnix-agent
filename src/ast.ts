@@ -125,8 +125,10 @@ export type RedirectOp =
 
 export interface Redirect {
   op: RedirectOp;
-  /** Target path (words are already flattened; no vars in v1 targets except $VAR which is kept raw). */
+  /** Literal path or display spelling of an expanded target. */
   target: string;
+  /** Retain quoting until the command runs, including inside a loop. */
+  targetWord?: Word;
   /** For << only: the raw body (tab-stripped for <<-), ending in a newline when terminated. */
   heredocBody?: string;
   /** For << only: quoted/escaped delimiter — the body must not be expanded. */

@@ -873,7 +873,7 @@ async function runPlans(
     }
 
     if (plan.preview) {
-      const output = await plan.preview(currentDir);
+      const output = await plan.preview(currentDir, () => opts.signal?.aborted === true || Date.now() >= deadline);
       if (opts.signal?.aborted || Date.now() >= deadline) {
         cancelled = opts.signal?.aborted === true;
         timedOut = !cancelled;

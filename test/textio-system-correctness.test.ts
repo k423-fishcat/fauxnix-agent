@@ -112,7 +112,11 @@ describe('wc counters', () => {
     expect(lines).not.toContain('fx-wdcount');
     expect(lines).not.toContain('fx-splitlines');
     expect(lines).not.toContain('GetByteCount');
-    expect(lines.match(/ReadAllBytes/g)).toHaveLength(1);
+    expect(lines).not.toContain('ReadAllBytes');
+    expect(lines.match(/OpenRead/g)).toHaveLength(1);
+    expect(bodyOf('wc -lc input.txt')).not.toContain('fx-decode');
+    expect(translateCommandList(parseCommand('wc -lc input.txt'))[0].script).toContain('class FauxnixTextPump');
+    expect(translateCommandList(parseCommand('wc -l'))[0].script).not.toContain('class FauxnixTextPump');
     expect(bodyOf('wc -lwc input.txt').match(/ReadAllBytes/g)).toHaveLength(1);
     expect(bodyOf('wc -c input.txt')).not.toContain('ReadAllBytes');
   });

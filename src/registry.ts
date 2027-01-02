@@ -34,6 +34,8 @@ export interface PipelineCtx {
   position: 'first' | 'middle' | 'last';
   /** True when stdin is available (piped input or `< file` redirect). */
   hasStdin: boolean;
+  /** For byte-aware handlers only: $input supplies a redirected path, not decoded text. */
+  stdinFile?: boolean;
   /** Whether translation is preparing an executable plan or only rendering it. */
   translationMode?: 'execute' | 'pure';
 }

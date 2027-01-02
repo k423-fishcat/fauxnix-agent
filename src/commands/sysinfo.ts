@@ -2746,7 +2746,7 @@ const readCmd: Handler = (args, ctx) => {
   const first = names[0];
   return [
     ctx.hasStdin
-      ? "$fx_line = [string]((@($input) | Select-Object -First 1))"
+      ? "$fx_line = ([string](@($input) | Select-Object -First 1) -split '\\r\\n?|\\n', 2)[0]"
       : "$fx_line = ''",
     ctx.hasStdin ? '' : '$script:fx_exit = 1',
     names.length === 1

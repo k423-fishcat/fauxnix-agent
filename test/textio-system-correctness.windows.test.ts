@@ -24,6 +24,12 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     writeFileSync(join(directory, 'unicode.txt'), 'A😀e\u0301\n');
     writeFileSync(join(directory, 'empty.txt'), '');
     writeFileSync(join(directory, 'gbk.txt'), Buffer.from([0xd6, 0xd0, 13, 10, 97]));
+    writeFileSync(join(directory, 'pair.txt'), '甲乙');
+    // C3 A9 alone is valid UTF-8. 81 40 forces GBK and has an ASCII trail.
+    writeFileSync(join(directory, 'dbcs.txt'), Buffer.from([0xc3, 0xa9, 0x81, 0x40, 0x42]));
+    // UTF-8 甲 followed by GBK 乙. A GBK decoder consumes the first LF.
+    writeFileSync(join(directory, 'mixed.log'), Buffer.from([0xe7, 0x94, 0xb2, 10, 0xd2, 0xd2, 10]));
+    writeFileSync(join(directory, 'blocks.log'), 'a'.repeat(65535) + '\n\nb');
     session = new FauxnixSession();
   });
 
@@ -66,6 +72,17 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     ['head -n +0002 lines.txt', 'a\nb\n'],
     ['head -vq -n1 lines.txt', 'a\n'],
     ['tail -vq -n1 lines.txt', 'c\n'],
+    ['head -c 3 pair.txt', '甲'],
+    ['tail -c 3 pair.txt', '乙'],
+    ['head --bytes=-3 pair.txt', '甲'],
+    ['tail --bytes=+4 pair.txt', '乙'],
+    ['head -c 2 dbcs.txt', '茅'],
+    ['head -c 3 dbcs.txt', '茅'],
+    ['tail -c 2 dbcs.txt', 'B'],
+    ["printf '甲乙' | head -c 3", '甲'],
+    ["printf '甲乙' | tail -c -3", '乙'],
+    ["printf 'A😀B' | head -c 4", 'A'],
+    ["printf 'A😀B' | tail -c 4", 'B'],
     ["echo -Een 'a\\nb'", 'a\nb'],
     ["echo -neE 'a\\nb'", 'a\\nb'],
     ['printf -- --', '--'],
@@ -80,6 +97,9 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     ['wc -c gbk.txt', '5 gbk.txt\n'],
     ['wc gbk.txt', '1 2 5 gbk.txt\n'],
     ['wc -lwmc gbk.txt', '1 2 4 5 gbk.txt\n'],
+    ['wc -lc mixed.log', '2 7 mixed.log\n'],
+    ['wc mixed.log', '2 1 7 mixed.log\n'],
+    ['wc -l blocks.log mixed.log', '2 blocks.log\n2 mixed.log\n4 total\n'],
     ["printf 'a b' | wc -lc gbk.txt -", '1 5 gbk.txt\n1 3 -\n2 8 total\n'],
   ])('executes %s', async (command, stdout) => {
     const result = await session.run(translateCommandList(parseCommand(command)), { cwd: directory });

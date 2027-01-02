@@ -36,8 +36,7 @@ const PS_SPLITLINES_FN = [
  * $fx_in_nl remembers that byte so a re-emit can keep it. Several items are
  * already one line each and count as newline-terminated.
  */
-const STDIN_INLINES = [
-  '$fx_items = @($input | ForEach-Object { [string]$_ })',
+const SPLIT_STDIN_ITEMS = [
   '$fx_in = New-Object System.Collections.Generic.List[string]',
   '$fx_in_nl = $false',
   'if ($fx_items.Count -eq 1) {',
@@ -53,6 +52,8 @@ const STDIN_INLINES = [
 
 /** stdin → raw item array (the 1-item rule keeps printf's exact byte tail). */
 const STDIN_ITEMS = '$fx_items = @($input | ForEach-Object { [string]$_ })';
+const STDIN_INLINES = STDIN_ITEMS + '\n' + SPLIT_STDIN_ITEMS;
+const FILE_INLINES = '$fx_items = @($input | ForEach-Object { fx-read $_ })\n' + SPLIT_STDIN_ITEMS;
 
 /**
  * Reconstruct the upstream byte stream: one item = raw printf-style payload
@@ -66,6 +67,37 @@ const PS_STDINRAW_FN = [
   "  return ''",
   '}',
 ].join('\n');
+
+// Select the encoding from the whole file, not a possibly incomplete slice.
+// A cut through a multibyte character excludes it on both sides.
+const PS_BYTECUT_FN = [
+  'function fx-bytecut($b, $at, $suffix) {',
+  '  if ($at -eq 0 -or $at -eq $b.Length) {',
+  ...PS_DECODE_BYTES.map(line => '  ' + line),
+  '  }',
+  '  try { [void][Text.UTF8Encoding]::new($false, $true).GetCharCount($b) }',
+  '  catch {',
+  '    try { $enc = [Text.Encoding]::GetEncoding(936) } catch { $enc = [Text.Encoding]::ASCII }',
+  // A pending GBK lead byte counts as one character to skip for a suffix,
+  // but is left pending for a prefix. The trail byte may itself look ASCII.
+  '    $n = $enc.GetDecoder().GetCharCount($b, 0, $at, $suffix)',
+  '    $text = $enc.GetString($b)',
+  '    if ($suffix) { return $text.Substring($n) }',
+  '    return $text.Substring(0, $n)',
+  '  }',
+  '  $step = if ($suffix) { 1 } else { -1 }',
+  '  while ($at -lt $b.Length -and ($b[$at] -band 0xc0) -eq 0x80) { $at += $step }',
+  '  if ($suffix) { return [Text.Encoding]::UTF8.GetString($b, $at, $b.Length - $at) }',
+  '  return [Text.Encoding]::UTF8.GetString($b, 0, $at)',
+  '}',
+].join('\n');
+
+const byteSource = (stdinFile?: boolean) => [
+  stdinFile
+    ? "  if ($fx_g -eq '-') { $fx_bytes = [byte[]]@(); if ($fx_items.Count) { $fx_bytes = [IO.File]::ReadAllBytes($fx_items[0]); $fx_items = @() }; $fx_disp = 'standard input' }"
+    : "  if ($fx_g -eq '-') { $fx_bytes = [Text.Encoding]::UTF8.GetBytes((fx-stdinraw $fx_items)); $fx_disp = 'standard input' }",
+  '  else { $fx_bytes = [IO.File]::ReadAllBytes($fx_g); $fx_disp = $fx_names[$fx_k] }',
+];
 
 /** Interpret \n \t \r \\ escapes (echo -e, printf %b). */
 const PS_UNESQ_FN = [
@@ -569,15 +601,9 @@ const head: Handler = (args, ctx) => {
   const bytesMode = nBytes !== null;
   const countLit = bytesMode ? nBytes! : nLines !== null ? nLines : '10';
 
-  const lines: string[] = [
-    PS_GLOB_FN,
-    PS_READTEXT_FN,
-    PS_SPLITLINES_FN,
-    PS_WRITE_FN,
-    fxTermLine(ctx.position),
-  ];
-  if (bytesMode) lines.push(STDIN_ITEMS, PS_STDINRAW_FN);
-  else lines.push(STDIN_INLINES);
+  const lines = [PS_GLOB_FN, PS_WRITE_FN, fxTermLine(ctx.position)];
+  if (bytesMode) lines.push(STDIN_ITEMS, PS_STDINRAW_FN, PS_BYTECUT_FN);
+  else lines.push(PS_READTEXT_FN, PS_SPLITLINES_FN, ctx.stdinFile ? FILE_INLINES : STDIN_INLINES);
   lines.push(
     ...psCollectFiles(
       operandWords,
@@ -594,18 +620,17 @@ const head: Handler = (args, ctx) => {
       '$fx_out = New-Object System.Text.StringBuilder',
       'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
       '  $fx_g = $fx_srcs[$fx_k]',
-      "  if ($fx_g -eq '-') { $fx_txt = (fx-stdinraw $fx_items); $fx_disp = 'standard input' }",
-      '  else { $fx_txt = fx-read $fx_g; $fx_disp = $fx_names[$fx_k] }',
+      ...byteSource(ctx.stdinFile),
       '  if ($fx_hdr) {',
       '    if (-not $fx_first) { [void]$fx_out.Append([string][char]10) }',
       "    [void]$fx_out.Append('==> ' + $fx_disp + ' <==' + [string][char]10)",
       '  }',
       '  $fx_first = $false',
       // GNU: --bytes=-N prints all but last N, including the whole input for -0.
-      '  if ($fx_count -lt 0) { $fx_len = [math]::Max(0, $fx_txt.Length + $fx_count) }',
-      '  elseif ($fx_dropLast) { $fx_len = $fx_txt.Length }',
-      '  else { $fx_len = [math]::Min($fx_count, $fx_txt.Length) }',
-      '  if ($fx_len -gt 0) { [void]$fx_out.Append($fx_txt.Substring(0, $fx_len)) }',
+      '  if ($fx_count -lt 0) { $fx_len = [math]::Max(0, $fx_bytes.Length + $fx_count) }',
+      '  elseif ($fx_dropLast) { $fx_len = $fx_bytes.Length }',
+      '  else { $fx_len = [math]::Min($fx_count, $fx_bytes.Length) }',
+      '  if ($fx_len -gt 0) { [void]$fx_out.Append((fx-bytecut $fx_bytes $fx_len $false)) }',
       '}',
       'fx-write $fx_out.ToString() $fx_term',
     );
@@ -803,15 +828,9 @@ const tail: Handler = (args, ctx) => {
   const bytesMode = nBytes !== null;
   const countLit = bytesMode ? nBytes! : fromLine ?? nLines ?? '10';
 
-  const lines: string[] = [
-    PS_GLOB_FN,
-    PS_READTEXT_FN,
-    PS_SPLITLINES_FN,
-    PS_WRITE_FN,
-    fxTermLine(ctx.position),
-  ];
-  if (bytesMode) lines.push(STDIN_ITEMS, PS_STDINRAW_FN);
-  else lines.push(STDIN_INLINES);
+  const lines = [PS_GLOB_FN, PS_WRITE_FN, fxTermLine(ctx.position)];
+  if (bytesMode) lines.push(STDIN_ITEMS, PS_STDINRAW_FN, PS_BYTECUT_FN);
+  else lines.push(PS_READTEXT_FN, PS_SPLITLINES_FN, ctx.stdinFile ? FILE_INLINES : STDIN_INLINES);
   lines.push(
     ...psCollectFiles(
       operandWords,
@@ -828,8 +847,7 @@ const tail: Handler = (args, ctx) => {
       '$fx_out = New-Object System.Text.StringBuilder',
       'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
       '  $fx_g = $fx_srcs[$fx_k]',
-      "  if ($fx_g -eq '-') { $fx_txt = (fx-stdinraw $fx_items); $fx_disp = 'standard input' }",
-      '  else { $fx_txt = fx-read $fx_g; $fx_disp = $fx_names[$fx_k] }',
+      ...byteSource(ctx.stdinFile),
       '  if ($fx_hdr) {',
       '    if (-not $fx_first) { [void]$fx_out.Append([string][char]10) }',
       "    [void]$fx_out.Append('==> ' + $fx_disp + ' <==' + [string][char]10)",
@@ -837,9 +855,9 @@ const tail: Handler = (args, ctx) => {
       '  $fx_first = $false',
       fromByte
         ? '  $fx_st = $fx_count - 1'
-        : '  $fx_st = $fx_txt.Length - $fx_count',
+        : '  $fx_st = $fx_bytes.Length - $fx_count',
       '  if ($fx_st -lt 0) { $fx_st = 0 }',
-      '  if ($fx_st -lt $fx_txt.Length) { [void]$fx_out.Append($fx_txt.Substring($fx_st)) }',
+      '  if ($fx_st -lt $fx_bytes.Length) { [void]$fx_out.Append((fx-bytecut $fx_bytes $fx_st $true)) }',
       '}',
       'fx-write $fx_out.ToString() $fx_term',
     );
@@ -888,7 +906,7 @@ const tail: Handler = (args, ctx) => {
 /* wc                                                                  */
 /* ------------------------------------------------------------------ */
 
-const wc: Handler = (args) => {
+const wc: Handler = (args, ctx) => {
   const { flags, operandWords } = parseWords(args);
   const wantL = flags.has('l');
   const wantW = flags.has('w');
@@ -900,11 +918,12 @@ const wc: Handler = (args) => {
   const pc = wantC || !anyFlag;
   const pm = wantM;
   const bytesOnly = pc && !pl && !pw && !pm;
+  const needText = pw || pm;
   // GNU: stdin (implicit or `-`) prints the classic 7-wide columns; real
   // file operands use dynamic widths; `-` displays the name '-'.
   const fromFiles = operandWords.some((w) => wordToString(w) !== '-');
+  const readsFiles = fromFiles || ctx.stdinFile;
   // Keep the row layout for totals, but only emit the requested counters.
-  const lineCount = "    $fx_nl = $fx_txt.Length - $fx_txt.Replace([string][char]10, '').Length";
   const wordCount = pw ? '(fx-wdcount @(fx-splitlines $fx_txt))' : '0';
   const charCount = pm ? '(fx-charcount $fx_txt)' : '0';
   const row = '    $fx_rows += ,@(' +
@@ -912,7 +931,7 @@ const wc: Handler = (args) => {
 
   return [
     PS_GLOB_FN,
-    ...(bytesOnly ? [] : ['function fx-decode($b) {', ...PS_DECODE_BYTES, '}']),
+    ...(readsFiles && needText ? ['function fx-decode($b) {', ...PS_DECODE_BYTES, '}'] : []),
     ...(pw ? [
       PS_SPLITLINES_FN,
       'function fx-wdcount($ls) {',
@@ -945,24 +964,34 @@ const wc: Handler = (args) => {
     '$fx_rows = @()',
     'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
     '  $fx_g = $fx_srcs[$fx_k]',
+    ...(ctx.stdinFile ? ["  if ($fx_g -eq '-' -and $fx_items.Count) { $fx_g = $fx_items[0]; $fx_items = @() }"] : []),
     "  if ($fx_g -eq '-') {",
     '    $fx_txt = fx-stdinraw $fx_items',
     ...(pl ? [
-      lineCount,
+      "    $fx_nl = $fx_txt.Length - $fx_txt.Replace([string][char]10, '').Length",
       // Only stdin counts an unterminated final row.
       "    if ($fx_txt -ne '' -and -not $fx_txt.EndsWith([string][char]10)) { $fx_nl++ }",
     ] : []),
     ...(pc ? ['    $fx_bc = [System.Text.Encoding]::UTF8.GetByteCount($fx_txt)'] : []),
     row,
-    '  } else {',
-    ...(bytesOnly ? [
+    ...(!readsFiles ? [] : bytesOnly ? [
+      '  } else {',
       '    $fx_rows += ,@(0, 0, [IO.FileInfo]::new($fx_g).Length, 0, $fx_names[$fx_k])',
     ] : [
-      '    $fx_bytes = [IO.File]::ReadAllBytes($fx_g)',
-      ...(pc ? ['    $fx_bc = $fx_bytes.Length'] : []),
-      '    $fx_txt = fx-decode $fx_bytes',
-      '    $fx_bytes = $null',
-      ...(pl ? [lineCount] : []),
+      '  } else {',
+      ...(needText ? ['    $fx_bytes = [IO.File]::ReadAllBytes($fx_g)'] : []),
+      // Count raw LF bytes before decoding: a GBK lead byte can swallow an LF.
+      // Reuse the one file read when word or character counts also need text.
+      ...(pl ? [
+        needText ? '    $fx_stream = [IO.MemoryStream]::new($fx_bytes)' : '    $fx_stream = [IO.File]::OpenRead($fx_g)',
+        '    try { $fx_nl, $fx_bc = [FauxnixTextPump]::CountLines($fx_stream) }',
+        '    finally { $fx_stream.Dispose(); $fx_stream = $null }',
+      ] : []),
+      ...(needText ? [
+        ...(pc && !pl ? ['    $fx_bc = $fx_bytes.Length'] : []),
+        '    $fx_txt = fx-decode $fx_bytes',
+        '    $fx_bytes = $null',
+      ] : []),
       row,
     ]),
     '  }',

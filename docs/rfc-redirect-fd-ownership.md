@@ -29,6 +29,7 @@ stderr discard and merge operations directly.
 
 ## Contract
 
+- These ownership rules apply to [expanded targets and nested commands](rfc-redirect-input-fidelity.md) at the point of execution.
 - Prep walks file redirects left-to-right (failed earlier `>` must not
   truncate a later file). Missing `<` targets still fail before the command.
 - **Output apply** (captured stdout/stderr → files / discard) uses the **last**

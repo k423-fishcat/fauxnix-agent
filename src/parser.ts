@@ -1791,11 +1791,12 @@ export function parseCommand(input: string): CommandList {
         const heredoc = t.heredoc;
         next();
         // fd-dup operators (2>&1, 1>&2) carry their own target
-        const target = op === '2>&1' || op === '1>&2' ? '' : readRedirectTarget();
+        const parts = op === '2>&1' || op === '1>&2' ? [] : readRedirectTarget();
+        const target = wordToString(parts);
         redirects.push(
           op === '<<' && heredoc
             ? { op: normalizeRedirect(op), target, heredocBody: heredoc.body, heredocQuoted: heredoc.quoted }
-            : { op: normalizeRedirect(op), target },
+            : { op: normalizeRedirect(op), target, ...(parts.some(needsExpansion) && { targetWord: parts }) },
         );
         continue;
       }
@@ -1963,29 +1964,15 @@ export function parseCommand(input: string): CommandList {
     return { kind: 'SimpleCommand', assignments, name, args, redirects };
   };
 
-  const readRedirectTarget = (): string => {
+  const readRedirectTarget = (): Word => {
     const t = next();
     if (t.type !== 'WORD') throw new FauxnixParseError('fauxnix: redirect target expected');
-    return wordToStringSafe(t.parts!);
+    return t.parts!;
   };
 
-  // ---- helpers on words (joined raw view) ----
-  function wordToStringSafe(w: Word): string {
-    return w
-      .map((p) => {
-        switch (p.kind) {
-          case 'Text':
-          case 'SingleQuoted':
-            return p.text;
-          case 'DoubleQuoted':
-            return p.parts
-              .map((q) => (q.kind === 'Text' || q.kind === 'SingleQuoted' ? q.text : ''))
-              .join('');
-          default:
-            return '';
-        }
-      })
-      .join('');
+  function needsExpansion(part: WordPart): boolean {
+    if (part.kind === 'DoubleQuoted') return part.parts.some(needsExpansion);
+    return part.kind !== 'Text' && part.kind !== 'SingleQuoted';
   }
 
   function isAssignment(w: Word): boolean {

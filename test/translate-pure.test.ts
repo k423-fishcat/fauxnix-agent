@@ -25,6 +25,14 @@ describe('side-effect-free translation', () => {
     readFileSpy.mockClear();
   });
 
+  it('rejects unsupported filename expansions before an earlier command can write', () => {
+    for (const path of ['"log-$(echo x)"', 'log-$((1+1))', '"$@"', '"${a[1]}"']) {
+      const list = parseCommand('echo first > marker; if true; then echo bad > ' + path + '; fi');
+      expect(() => translateCommandList(list, PURE_TRANSLATION)).toThrow(/complex redirect target/);
+    }
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
   it('distinguishes quoted native data and switches from bare mounts and file operands', () => {
     const script = (command: string) => translateCommandList(parseCommand(command), PURE_TRANSLATION)[0].script;
     for (const name of ['node', 'command node', '$tool', 'xargs node']) {
