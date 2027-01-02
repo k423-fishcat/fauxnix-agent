@@ -81,6 +81,8 @@ describe('heredoc parsing (#111 follow-up)', () => {
     expect(() => translateCommandList(parseCommand("cat < f << EOF\nx\nEOF"))).toThrow(
       /one stdin source/,
     );
+    expect(() => bodyOf("printf ignored | cat <<EOF < f\nx\nEOF")).toThrow(/one stdin source/);
+    expect(() => bodyOf("printf ignored | cat <<EOF &\nx\nEOF")).toThrow(/no stdin/);
   });
 
   it('fails loud: unexpandable shapes point at the quoted form', () => {

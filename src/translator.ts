@@ -2067,12 +2067,16 @@ function translateWhileReadPipe(cmd: WhileCommand, translation: TranslationConte
   return lines.join('\n');
 }
 
-function stdinTarget(c: ShellCommand): string | null {
-  let t: string | null = null;
+function stdinTarget(c: ShellCommand): Redirect | undefined {
+  let input: Redirect | undefined;
   for (const r of c.redirects) {
-    if (r.op === '<') t = r.target;
+    if (r.op !== '<' && r.op !== '<<') continue;
+    if (input && r.op !== input.op) {
+      throw new FauxnixParseError('fauxnix: combining < file with a heredoc is not supported; use one stdin source');
+    }
+    input = r;
   }
-  return t;
+  return input;
 }
 
 // These handlers must see file bytes before any UTF-8/GBK conversion.
@@ -2085,8 +2089,9 @@ function stdinSource(c: ShellCommand, path: string): string {
   return 'fx-readlines ' + path + (feedsFile(c) ? ' $true' : '');
 }
 
-function stdinReadExpr(c: ShellCommand, target: string): string {
-  const n = normalizeLiteralPath(target);
+function stdinReadExpr(c: ShellCommand, input: Redirect): string {
+  if (input.op === '<<') return '@(' + heredocBodyExpr(input) + ')';
+  const n = normalizeLiteralPath(input.target);
   if (n === 'NUL') return '@()';
   return '@(' + stdinSource(c, pathExpr(n)) + ')';
 }
@@ -2116,9 +2121,6 @@ function withShellRedirects(commands: ShellCommand[], { defs, call }: PipelinePa
   for (const [i, command] of commands.entries()) {
     for (const r of command.redirects) {
       if (r.op === '<' || r.op === '<<') {
-        if (r.op === '<<' && command.redirects.some(other => other.op === '<')) {
-          throw new FauxnixParseError('fauxnix: combining < file with a heredoc is not supported; use one stdin source');
-        }
         const source = r.op === '<' ? stdinSource(command, redirectPath(r)) : heredocBodyExpr(r);
         setup.push('$fx_rin' + i + ' = @(' + source + ')');
         if (i === 0) feed = '$fx_rin0 | ';
@@ -2137,7 +2139,7 @@ function withShellRedirects(commands: ShellCommand[], { defs, call }: PipelinePa
           setup.push('[Console]::SetOut($fx_rw)');
           redirectOut = true;
         }
-        if (r.op.startsWith('2') || r.op.startsWith('&')) setup.push('[Console]::SetError($fx_rw)');
+        if (redirectsStderr(r)) setup.push('[Console]::SetError($fx_rw)');
       }
     }
   }
@@ -2168,6 +2170,10 @@ function withShellRedirects(commands: ShellCommand[], { defs, call }: PipelinePa
 /** `>` `>>` `&>` `&>>` — Node last-stage apply cannot honor these on earlier stages. */
 function isStdoutFileRedirect(op: Redirect['op']): boolean {
   return op === '>' || op === '>>' || op === '&>' || op === '&>>';
+}
+
+function redirectsStderr({ op }: Redirect): boolean {
+  return op.startsWith('2') || op.startsWith('&');
 }
 
 const NONLAST_STDOUT_REDIRECT_MSG =
@@ -2205,7 +2211,7 @@ function pipelineStderr(command: ShellCommand): 'merge' | 'discard' | undefined 
 }
 
 /** Collect terminal writes and line objects as one payload for the next stage. */
-function withPipelineStderr(body: string, mode: 'merge' | 'discard'): string {
+function withPipelineCapture(body: string, mode: 'merge' | 'discard' | 'inherit'): string {
   return [
     '$fx_pipeOut = [Console]::Out',
     '$fx_pipeErr = [Console]::Error',
@@ -2216,7 +2222,9 @@ function withPipelineStderr(body: string, mode: 'merge' | 'discard'): string {
     'try {',
     '  $script:fx_csub = $false',
     '  [Console]::SetOut($fx_pipeText)',
-    '  [Console]::SetError(' + (mode === 'merge' ? '$fx_pipeText' : '[IO.TextWriter]::Null') + ')',
+    ...(mode === 'inherit' ? [] : [
+      '  [Console]::SetError(' + (mode === 'merge' ? '$fx_pipeText' : '[IO.TextWriter]::Null') + ')',
+    ]),
     '  $input | & {',
     indentBlock(body),
     '  } | ForEach-Object { $fx_pipeText.WriteLine([string]$_) }',
@@ -2476,6 +2484,7 @@ export function translatePipelineBody(p: {
     for (const command of p.commands) assertPureShellCommand(command);
   }
   const pipeStderr = p.commands.slice(0, -1).map(pipelineStderr);
+  const stageStdin = p.commands.map(stdinTarget);
   // Every pipeline stage needs its own status slot. Handlers deliberately use
   // `$script:fx_exit` because their helper functions run in child scopes; in a
   // pipeline that shared flag lets an earlier failure leak into a successful
@@ -2488,7 +2497,7 @@ export function translatePipelineBody(p: {
   try {
   for (let i = 0; i < p.commands.length; i++) {
     const c = p.commands[i];
-    const hasStdin = i > 0 || c.redirects.some((r) => r.op === '<' || r.op === '<<');
+    const hasStdin = i > 0 || !!stageStdin[i];
     let position: PipelineCtx['position'] =
       i === 0 ? 'first' : i === p.commands.length - 1 ? 'last' : 'middle';
     if (translation.stagePosition && i === p.commands.length - 1) {
@@ -2516,6 +2525,7 @@ export function translatePipelineBody(p: {
   const names: string[] = [];
   const defs: string[] = [];
   const statusVar = '$fx_pipe_status' + pipelineId;
+  const scopedStderr = preparedInputs && p.commands.at(-1)!.redirects.some(redirectsStderr);
   for (let i = 0; i < bodies.length; i++) {
     const name = '__fx_s' + stageSeq++;
     names.push(name);
@@ -2527,23 +2537,34 @@ export function translatePipelineBody(p: {
       isolatedBody = '$script:fx_exit = 0\n' + isolatedBody +
         '\nif ($script:fx_exit -ne 0) { ' + slot + ' = $script:fx_exit }';
     }
-    const stderr = pipeStderr[i];
-    const indented = indentBlock(stderr ? withPipelineStderr(isolatedBody, stderr) : isolatedBody);
+    if (scopedStderr && i === bodies.length - 1) {
+      isolatedBody = '[Console]::SetError($fx_lastErr)\n' + isolatedBody;
+    }
+    // A single line object and an unterminated payload are both strings.
+    // Keep the actual terminator. cat/echo/printf already emit one raw item.
+    const current = p.commands[i];
+    const producer = current.kind === 'SimpleCommand' && current.name ? literalOfWord(current.name) : null;
+    const next = p.commands[i + 1];
+    const consumer = next?.kind === 'SimpleCommand' && next.name ? literalOfWord(next.name) : null;
+    const exact = !stageStdin[i + 1] && ['wc', 'read', 'cat', 'head', 'tail'].includes(consumer ?? '') &&
+      !['cat', 'echo', 'printf'].includes(producer ?? '');
+    const capture = pipeStderr[i] ?? (exact ? 'inherit' : undefined);
+    const indented = indentBlock(capture ? withPipelineCapture(isolatedBody, capture) : isolatedBody);
     defs.push('function ' + name + ' {\n' + indented + '\n}');
   }
   const pipelineName = '__fx_p' + pipelineId;
   const statuses = bodies.map(() => '0').join(', ');
-  const stageStdin = p.commands.map((c) => stdinTarget(c));
-  const middleStdin = stageStdin.some((t, i) => i > 0 && t !== null);
+  const middleStdin = stageStdin.some((input, i) => i > 0 && input);
   let pipelineInner: string;
   if (middleStdin) {
-    // A non-first `< file` replaces the pipe as that stage's stdin. Run
+    // A non-first `< file` or heredoc replaces that stage's stdin. Run
     // earlier stages anyway (they may have side effects) but do not feed
     // their stream into the redirected stage.
     const seq: string[] = ['    $fx_cur = @($input)'];
     for (let i = 0; i < names.length; i++) {
-      if (stageStdin[i] !== null && i > 0) {
-        seq.push('    $fx_cur = ' + (preparedInputs ? '$fx_rin' + i : stdinReadExpr(p.commands[i], stageStdin[i]!)));
+      const input = stageStdin[i];
+      if (input && i > 0) {
+        seq.push('    $fx_cur = ' + (preparedInputs ? '$fx_rin' + i : stdinReadExpr(p.commands[i], input)));
       }
       if (i === names.length - 1) seq.push('    $fx_cur | ' + names[i]);
       else seq.push('    $fx_cur = @($fx_cur | ' + names[i] + ')');
@@ -2558,6 +2579,9 @@ export function translatePipelineBody(p: {
       'function ' + pipelineName + ' {',
       '  ' + statusVar + ' = @(' + statuses + ')',
       '  try {',
+      // Setup errors follow descriptor order. During execution only the
+      // last stage uses that binding; earlier stages inherit the caller.
+      ...(scopedStderr ? ['    $fx_lastErr = [Console]::Error; [Console]::SetError($fx_re)'] : []),
       // The wrapper forwards redirect input to stage zero. With no input,
       // PowerShell still invokes a regular function once, which preserves the
       // existing no-stdin pipeline behavior on Windows PowerShell 5.1.
@@ -2702,19 +2726,17 @@ export function translateCommandList(
     const heredocRedirects = cmds.length
       ? cmds[0].redirects.filter((r) => r.op === '<<')
       : [];
-    if (heredocRedirects.length && stdinRedirects.length) {
-      throw new FauxnixParseError(
-        'fauxnix: combining < file with a heredoc is not supported; use one stdin source',
-      );
-    }
-    const dynamic = redirects.some(r => r.targetWord);
-    const { defs, call } = translatePipelineBody(seg.pipeline, translation, dynamic);
+    // Once captured, upstream and final stderr are indistinguishable. Bind
+    // the final redirect in the shell if any upstream stage uses caller stderr.
+    const shellRedirects = redirects.some(r => r.targetWord) ||
+      (!seg.background && outputRedirects.some(redirectsStderr) && cmds.slice(0, -1).some(c => !pipelineStderr(c)));
+    const { defs, call } = translatePipelineBody(seg.pipeline, translation, shellRedirects);
     if (seg.background && cmds.some((c) => c.kind === 'Function')) {
       throw new FauxnixParseError(
         'fauxnix: defining a function in the background is not supported; define it in the foreground',
       );
     }
-    if (seg.background && (heredocRedirects.length || stdinRedirects.length)) {
+    if (seg.background && redirects.some(r => r.op === '<' || r.op === '<<')) {
       throw new FauxnixParseError(
         'fauxnix: a background command (cmd &) has no stdin; drop the heredoc/< feed or run in the foreground',
       );
@@ -2724,7 +2746,7 @@ export function translateCommandList(
         'fauxnix: output redirection with & is not supported yet (PS 5.1 encodings would diverge from bash-written files); use a foreground run or wait for redirect encoding parity',
       );
     }
-    if (dynamic) {
+    if (shellRedirects) {
       const body = withShellRedirects(cmds, { defs, call });
       return { op: seg.op, script: wrapScript(body), body, redirects: [], outputRedirects: [], stdinRedirects: [] };
     }

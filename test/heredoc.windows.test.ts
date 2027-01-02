@@ -49,6 +49,12 @@ describe.skipIf(!runnable)('heredocs on Windows (runtime parity)', { timeout: 30
     ["cat << 'EOF'\na\n\nb\nEOF", 'a\n\nb\n'],
     // heredoc plus output redirect on the same command
     ["cat << 'EOF' > out.txt\nwritten\nEOF\ncat out.txt", 'written\n'],
+    // A later stage owns its input; upstream still runs for side effects.
+    ["printf yes | cat <<EOF > result\nno\nEOF\ncat result", 'no\n'],
+    ["printf seen | tee marker | cat <<'EOF' | cat\n$NAME\n\nEOF\ncat marker", '$NAME\n\nseen'],
+    ['V=world; out=expanded; printf old | cat <<EOF > "$out"\nhello $V\nEOF\ncat expanded', 'hello world\n'],
+    ['printf old | wc -c <<EOF\nEOF', '0\n'],
+    ['cat <<A | cat <<B <<C\none\nA\ntwo\nB\nthree\nC', 'three\n'],
     // multiple heredocs: the last one is stdin, like bash
     ["cat << A << B\nfirst\nA\nsecond\nB", 'second\n'],
     // empty body

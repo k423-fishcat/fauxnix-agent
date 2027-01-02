@@ -1,3 +1,4 @@
+import { isAscii } from 'node:buffer';
 import { open, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { wordToString, type ShellCommand, type Word } from './ast.js';
@@ -6,6 +7,7 @@ import { literalOfWord, normalizeLiteralPath, PURE_TRANSLATION, translateSimple,
 // The execution path still owns exit status, chain semantics, and UTF-8 clipping.
 // A miss always returns to the already translated PowerShell command.
 const MAX_PREVIEW_BYTES = 1024 * 1024;
+const BYTE_PROBE_LIMIT = 64 * 1024;
 const TAIL_PROBE_BYTES = 16 * 1024;
 const WC_CHUNK_BYTES = 256 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -44,13 +46,15 @@ export function rgHeadBody(commands: ShellCommand[], fallback: string): string {
   if (commands.length !== 2 || search.kind !== 'SimpleCommand' || head.kind !== 'SimpleCommand' ||
       !search.name || literalOfWord(search.name) !== 'rg' || !head.name || literalOfWord(head.name) !== 'head' ||
       search.assignments.length || head.assignments.length || search.redirects.length || head.redirects.length ||
-      search.args.some(word => literal(word) === undefined)) return fallback;
+      search.args.some(word => {
+        const arg = literal(word);
+        return arg === undefined || /^(?:--null(?:-data)?$|-[^-]*0)/.test(arg);
+      })) return fallback;
   const count = lineCount(head.args.map(literal));
   if (!count) return fallback;
 
-  // fx-native replays one string per line. As in head's STDIN_INLINES, empty
-  // items contribute no text and a single item has no implicit trailing LF.
-  // Look ahead even for head -1 to distinguish a single match from a prefix.
+  // rg terminates each match, even a single blank line. Leave NUL-delimited
+  // output to the ordinary pipeline, which preserves the raw stream.
   return [
     'if ($global:fx_fnmap) {',
     fallback,
@@ -58,12 +62,9 @@ export function rgHeadBody(commands: ShellCommand[], fallback: string): string {
     '  function __fx_search {',
     translateSimple(search, 'first', false, PURE_TRANSLATION, { skipFunctions: true }),
     '  }',
-    '  $fx_seen = 0',
-    "  $fx_lines = @(__fx_search | Where-Object { $fx_seen++; $_ -ne '' } | Select-Object -First " + Math.max(count, 2) + ')',
+    '  $fx_lines = @(__fx_search | Select-Object -First ' + count + ')',
     '  if ($fx_lines.Count) {',
-    count === 1 ? '    [Console]::Out.Write([string]$fx_lines[0])'
-      : '    [Console]::Out.Write([string]::Join([string][char]10, [string[]]$fx_lines))',
-    '    if ($fx_seen -gt 1) { [Console]::Out.Write([char]10) }',
+    '    [Console]::Out.Write([string]::Join([string][char]10, [string[]]$fx_lines) + [char]10)',
     '  }',
     '  $script:fx_exit = 0',
     '}',
@@ -75,9 +76,9 @@ export function planPreview(cmd: ShellCommand): SegmentPlan['preview'] {
   if (cmd.kind !== 'SimpleCommand' || !cmd.name || cmd.assignments.length) return;
   const name = literalOfWord(cmd.name);
   const input = cmd.redirects[0];
-  // Only a single literal wc input can bypass redirect setup without skipping
-  // a file open, an expansion or an output side effect.
-  if (input && (name !== 'wc' || cmd.redirects.length !== 1 || input.op !== '<' || input.targetWord)) return;
+  // Never skip a file open, an expansion or an output side effect.
+  if (input && (cmd.redirects.length !== 1 || input.op !== '<' || input.targetWord ||
+      (name !== 'wc' && name !== 'head' && name !== 'tail'))) return;
   if (name === 'pwd' && !cmd.args.length) {
     return async cwd => {
       // TEMP often includes an 8.3 username. Get-Location prints the long name.
@@ -93,16 +94,26 @@ export function planPreview(cmd: ShellCommand): SegmentPlan['preview'] {
   const operand = input ? input.target : args.pop();
   const file = operand && /^\/[a-z]\//i.test(operand) ? normalizeLiteralPath(operand) : operand;
   if (!file || /^[-~\\/]|[*?[\]\0`]/.test(file) || args.some(a => a === undefined)) return;
+  // resolve() would strip a trailing separator and accept a file as a directory.
+  if (/[\\/]$/.test(file)) return;
   // No device paths, drive-relative paths or alternate data streams.
   if (file.replace(/^[a-z]:[\\/]/i, '').includes(':') ||
       /(?:^|[\\/])(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(file)) return;
   let start = 0;
   let end: number | undefined;
+  let byteCount: number | undefined;
   if (name === 'head' || name === 'tail') {
-    const count = lineCount(args);
-    if (!count) return;
-    if (name === 'head') end = count;
-    else start = -count;
+    const bytes = args.length === 2 && (args[0] === '-c' || args[0] === '--bytes') ? args[1]
+      : args.length === 1 ? args[0]?.match(/^(?:-c|--bytes=)(\d+)$/)?.[1] : undefined;
+    if (bytes !== undefined) {
+      if (!/^\d{1,5}$/.test(bytes) || Number(bytes) > BYTE_PROBE_LIMIT) return;
+      byteCount = Number(bytes);
+    } else {
+      const count = lineCount(args);
+      if (input || !count) return;
+      if (name === 'head') end = count;
+      else start = -count;
+    }
   } else if (name === 'sed') {
     if (args.length !== 2 || args[0] !== '-n') return;
     const range = args[1]?.match(/^([1-9]\d{0,7})(?:,([1-9]\d{0,7}))?p$/);
@@ -122,6 +133,18 @@ export function planPreview(cmd: ShellCommand): SegmentPlan['preview'] {
       try {
         const info = await handle.stat();
         if (!info.isFile()) return;
+        if (byteCount !== undefined) {
+          const take = Math.min(info.size, byteCount);
+          const start = name === 'tail' ? info.size - take : 0;
+          // A GBK lead byte just before the slice can consume an ASCII byte.
+          const guard = start > 0 ? 1 : 0;
+          const size = take + guard;
+          const bytes = Buffer.allocUnsafe(size + 1);
+          const { bytesRead } = await handle.read(bytes, 0, bytes.length, start - guard);
+          if (bytesRead !== Math.min(bytes.length, info.size - start + guard) ||
+              !isAscii(bytes.subarray(0, size))) return;
+          return bytes.toString('ascii', guard, size);
+        }
         if (name === 'wc') {
           const suffix = input ? '\n' : ' ' + file + '\n';
           if (args[0] === '-c') return info.size + suffix;

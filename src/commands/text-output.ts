@@ -16,7 +16,9 @@ export const PS_WRITE_FN = [
   // so interior newlines survive (PS would otherwise join lines with spaces).
   '  if ($script:fx_csub) { $s; return }',
   '  if (-not $term) { $s; return }',
-  '  if (-not $s.EndsWith([string][char]10)) { [Console]::Out.Write($s); return }',
+  // A capturing pipeline writes to a StringWriter. Do not split the payload
+  // into thousands of objects just to join them again in the next stage.
+  '  if ($fx_pipeText -or -not $s.EndsWith([string][char]10)) { [Console]::Out.Write($s); return }',
   '  $t = $s.Substring(0, $s.Length - 1)',
   '  foreach ($fx_l in $t.Split([char]10)) { $fx_l }',
   '}',

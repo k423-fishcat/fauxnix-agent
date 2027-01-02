@@ -930,7 +930,7 @@ async function runPlans(
         },
       });
     for (const r of plan.redirects) {
-      // Heredocs are translator-owned (the body is piped into stage zero);
+      // Heredocs are translator-owned (the body is piped into its stage);
       // the delimiter is not a file to open.
       if (r.op === '<<') continue;
       if (r.op === '2>&1' || r.op === '1>&2') {
@@ -943,6 +943,14 @@ async function runPlans(
         continue;
       }
       const target = resolveTarget(winTarget(r.target));
+      // On Windows even openSync("file/", "w") can truncate "file".
+      if (/[\\/]$/.test(r.target)) {
+        const info = await fs.stat(target).catch(() => undefined);
+        const reason = !info ? 'No such file or directory' : info.isDirectory() ? 'Is a directory' : 'Not a directory';
+        emitPrepError('bash: ' + r.target + ': ' + reason + '\n');
+        redirectPrepFailed = true;
+        break;
+      }
       if (r.op === '<') {
         if (isNulPath(target)) continue;
         if (!existsSync(target)) {

@@ -120,7 +120,7 @@ export interface Assignment {
 export type RedirectOp =
   | '>' | '>>' | '2>' | '2>>' | '&>' | '&>>'
   | '2>&1' | '1>&2' | '<'
-  /** Heredoc: target is the delimiter; the body feeds stage zero as stdin. */
+  /** Heredoc: target is the delimiter; the body replaces this stage's stdin. */
   | '<<';
 
 export interface Redirect {

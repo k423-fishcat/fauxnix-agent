@@ -61,6 +61,25 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     }
   });
 
+  it('reads ASCII byte ranges and falls back when GBK changes either boundary', async () => {
+    const pad = Buffer.alloc(65537, 97);
+    writeFileSync(join(directory, 'edges'), Buffer.concat([Buffer.from('start\r\n'), pad, Buffer.from('end\r\n')]));
+    // C3 A9 looks like UTF-8 in isolation. The last GBK pair ends in ASCII '@'.
+    writeFileSync(join(directory, 'mixed-edges'), Buffer.concat([
+      Buffer.from([0xc3, 0xa9]), pad, Buffer.from([0x81, 0x40, 0x42]),
+    ]));
+    for (const [command, stdout] of [
+      ['head -c 7 edges', 'start\r\n'],
+      ['tail -c 5 < edges', 'end\r\n'],
+      ['head -c 2 < mixed-edges', '茅'],
+      ['tail -c 2 mixed-edges', 'B'],
+      ['tail -c 0 edges', ''],
+    ]) {
+      const result = await session.run(translateCommandList(parseCommand(command)), { cwd: directory });
+      expect(result, command).toMatchObject({ exitCode: 0, stderr: '', stdout });
+    }
+  });
+
   it.each([
     ['head -vn 2 lines.txt', '==> lines.txt <==\na\nb\n'],
     ['head -qc-2 lines.txt', 'a\nb\n'],
@@ -100,7 +119,7 @@ describe.skipIf(!runnable)('text and system command regression execution', { tim
     ['wc -lc mixed.log', '2 7 mixed.log\n'],
     ['wc mixed.log', '2 1 7 mixed.log\n'],
     ['wc -l blocks.log mixed.log', '2 blocks.log\n2 mixed.log\n4 total\n'],
-    ["printf 'a b' | wc -lc gbk.txt -", '1 5 gbk.txt\n1 3 -\n2 8 total\n'],
+    ["printf 'a b' | wc -lc gbk.txt -", '1 5 gbk.txt\n0 3 -\n1 8 total\n'],
   ])('executes %s', async (command, stdout) => {
     const result = await session.run(translateCommandList(parseCommand(command)), { cwd: directory });
     expect(result.exitCode, result.stderr).toBe(0);

@@ -49,6 +49,8 @@ const workloads={
   // A local assignment forces the host even when file previews are enabled.
   mcp_host_256k:'FX_CHECK=1 cat response.txt',
   mcp_wc_lines:'wc -l large.txt',
+  mcp_bytes_head:'head -c 128 large.txt',
+  mcp_bytes_tail:'tail -c 128 large.txt',
   mcp_tail_1m:'tail -20 threshold.txt',
   mcp_tail_8m:'tail -20 large.txt',
   read_report:Array.from({length:32},(_,i)=>`printf 'line${i}\\n'`).join('; '),
@@ -86,6 +88,8 @@ try{
           assert.equal(result.truncated,false);
           if(workload==='mcp_host_256k')assert.equal(result.stdout,payload);
           if(workload==='mcp_wc_lines')assert.equal(result.stdout,'65536 large.txt\n');
+          if(workload==='mcp_bytes_head')assert.equal(result.stdout,previewRow);
+          if(workload==='mcp_bytes_tail')assert.equal(result.stdout,finalRow);
           if(workload.startsWith('mcp_tail_'))assert.equal(result.stdout,previewRow.repeat(19)+finalRow);
         }
         answers[name]=result.stdout;

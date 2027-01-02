@@ -49,6 +49,8 @@ node dist/index.js doctor
 
 统计大日志行数时直接用 `wc -l app.log`，不必先 `cat` 再接管道。单个文件按块统计换行符，不需要启动 PowerShell，也不需要先判断日志编码。
 
+只看日志开头或末尾的 64 字节，用 `head -c 64 app.log` 或 `tail -c 64 app.log`。预览不超过 64 KiB 且能确定是 ASCII 时，只读对应片段；遇到可能截断中文字符的边界，仍按整份文件判断编码。
+
 程序使用当前账户权限运行，请保留客户端的审批机制。详见[安全边界](SECURITY.md)和[兼容性说明](docs/compatibility.md)。
 
 ## 来源

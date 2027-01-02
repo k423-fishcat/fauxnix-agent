@@ -32,11 +32,15 @@ stderr discard and merge operations directly.
 - These ownership rules apply to [expanded targets and nested commands](rfc-redirect-input-fidelity.md) at the point of execution.
 - Prep walks file redirects left-to-right (failed earlier `>` must not
   truncate a later file). Missing `<` targets still fail before the command.
-- **Output apply** (captured stdout/stderr → files / discard) uses the **last**
-  stage's redirects only.
+- **Output apply** is local to each stage. A final `2>`, `2>>`, `2>&1` or
+  combined redirect cannot capture diagnostics from an earlier stage. If
+  upstream stderr still goes to the caller, prepare the final descriptors
+  in the shell before execution, then switch stderr on entry to the last
+  stage. The executor cannot separate the streams after capture.
 - **Stdin feed** (`FAUXNIX_STDIN_FILE`) uses the **first** stage's `<` only.
-- A non-first stage with `< file` reads that file as `$input` and does not
-  consume the previous stage's stream (the previous stage still runs).
+- A non-first stage with `< file` or `<<EOF` reads its own input instead of
+  the pipe (the previous stage still runs). The last heredoc wins. Combining
+  a heredoc and a file on the same stage fails before execution.
 - `< /dev/null` on any stage is empty input. `>/dev/null` / `&>/dev/null` on
   the last stage discards captured stdout (and stderr for `&>`).
 - Successive stdout redirects last-win: `>/dev/null >file` writes the command
@@ -54,7 +58,7 @@ stderr discard and merge operations directly.
 
 ## Non-goals
 
-- Heredocs, process substitution, `n>` for fds other than 1/2.
+- Process substitution, `n>` for fds other than 1/2.
 - Job-object / Linux hosts.
 - Version bump / npm publish.
 
@@ -64,6 +68,9 @@ stderr discard and merge operations directly.
 - `echo hi >/dev/null > lastwins.txt` → file contains `hi`.
 - `cat missing.txt &>/dev/null` → empty stderr.
 - `printf x | cat < fruits.txt | head -1` → `apple`.
+- `printf x | cat <<EOF > result` writes the heredoc body, not `x`.
+- `cat missing | cat 2>/dev/null` still reports the first stage's error.
+- `cat missing | cat other 2>err` sends only the second error to `err`.
 - Existing `> >> 2>/dev/null 2>&1` and failed-`>` order tests stay green.
 - `echo hi >f | cat` → translate-time `FauxnixParseError` (C-6 first slice).
 - `cat missing 2>&1 | grep missing` → diagnostic on stdout, status 0.

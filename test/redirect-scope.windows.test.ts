@@ -69,6 +69,42 @@ describe.skipIf(process.platform !== 'win32')('redirect scope and input fidelity
     expect(contents('combined')).toContain('cat: missing');
   });
 
+  it('never strips the directory separator from a file redirect', async () => {
+    writeFileSync(file('flag'), 'KEEP');
+    for (const target of ['flag/', "'flag\\'"]) {
+      for (const cmd of ['wc -c < ', 'printf BAD > ', 'printf BAD >> ']) {
+        const result = await run(cmd + target + ' && echo PASS');
+        expect(result, cmd + target).toMatchObject({ exitCode: 1, stdout: '', stderr: expect.stringContaining('flag') });
+        expect(contents('flag')).toBe('KEEP');
+      }
+    }
+    expect(await run('printf BAD 2>setup-errors < flag/ > unopened')).toMatchObject({ exitCode: 1, stderr: '' });
+    expect(contents('setup-errors')).toContain('flag/');
+    expect(existsSync(file('unopened'))).toBe(false);
+  });
+
+  it('keeps earlier diagnostics on the caller when the final stage redirects stderr', async () => {
+    const upstream = 'cat: upstream: No such file or directory\n';
+    const downstream = 'cat: downstream: No such file or directory\n';
+    expect(await run('cat upstream | cat 2>/dev/null'))
+      .toMatchObject({ exitCode: 0, stdout: '', stderr: upstream });
+    expect(await run('cat upstream | cat | cat downstream 2>&1 >/dev/null'))
+      .toMatchObject({ exitCode: 1, stdout: downstream, stderr: upstream });
+    expect(await run('cat upstream | cat downstream > both 2>&1'))
+      .toMatchObject({ exitCode: 1, stdout: '', stderr: upstream });
+    expect(contents('both')).toBe(downstream);
+    expect(await run('err=last; if true; then cat upstream | cat downstream 2>"$err"; cat upstream; fi'))
+      .toMatchObject({ exitCode: 1, stdout: '', stderr: upstream + upstream });
+    expect(contents('last')).toBe(downstream);
+  });
+
+  it('separates native stage errors and retains the last exit status', async () => {
+    writeFileSync(file('native-err'), 'initial\n');
+    const r = await run("node -e 'console.error(\"earlier\")' | node -e 'console.error(\"last\");process.exitCode=7' 2>>native-err");
+    expect(r).toMatchObject({ exitCode: 7, stdout: '', stderr: 'earlier\n' });
+    expect(contents('native-err')).toBe('initial\nlast\n');
+  });
+
   it('preserves redirected CRLF, blank lines and unterminated tails for native and translated consumers', async () => {
     const probe = "node -e 'process.stdout.write(require(\"node:fs\").readFileSync(0))' < in.txt";
     for (const text of ['a\r\n', '\n', '中\r\n\r\nlast', '']) {

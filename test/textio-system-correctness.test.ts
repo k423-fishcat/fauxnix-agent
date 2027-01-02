@@ -51,6 +51,17 @@ describe('head supported count parsing', () => {
   });
 });
 
+it('bounds byte probes to short file prefixes and suffixes', () => {
+  for (const command of ['head -c 65536 file', 'tail -c 64 < file']) {
+    const body = bodyOf(command);
+    expect(body).toContain('$file.Read($buf, 0, $buf.Length)');
+    expect(body).toContain('finally { $file.Dispose() }');
+  }
+  for (const command of ['head -c -0 file', 'tail -c +2 file', 'head -c 65537 file', 'printf x | tail -c1']) {
+    expect(bodyOf(command)).not.toContain('fx-byteread');
+  }
+});
+
 describe('ordered text option toggles', () => {
   it.each(['head', 'tail'])('%s uses the last header option', (command) => {
     for (const prefix of ['-vq', '-v -q', '--verbose --quiet', '--verbose --silent']) {

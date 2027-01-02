@@ -45,7 +45,10 @@ const SPLIT_STDIN_ITEMS = [
   "  if ($fx_raw1 -ne '') { $fx_in.AddRange([string[]]@(fx-splitlines $fx_raw1)) }",
   '} else {',
   '  if ($fx_items.Count -gt 1) { $fx_in_nl = $true }',
-  '  foreach ($fx_it in $fx_items) { $fx_in.AddRange([string[]]@(fx-splitlines $fx_it)) }',
+  '  foreach ($fx_it in $fx_items) {',
+  "    if ($fx_it.Length -eq 0) { $fx_in.Add('') }",
+  '    else { $fx_in.AddRange([string[]]@(fx-splitlines $fx_it)) }',
+  '  }',
   '}',
   '$fx_in = @($fx_in)',
 ].join('\n');
@@ -92,12 +95,35 @@ const PS_BYTECUT_FN = [
   '}',
 ].join('\n');
 
-const byteSource = (stdinFile?: boolean) => [
-  stdinFile
-    ? "  if ($fx_g -eq '-') { $fx_bytes = [byte[]]@(); if ($fx_items.Count) { $fx_bytes = [IO.File]::ReadAllBytes($fx_items[0]); $fx_items = @() }; $fx_disp = 'standard input' }"
-    : "  if ($fx_g -eq '-') { $fx_bytes = [Text.Encoding]::UTF8.GetBytes((fx-stdinraw $fx_items)); $fx_disp = 'standard input' }",
-  '  else { $fx_bytes = [IO.File]::ReadAllBytes($fx_g); $fx_disp = $fx_names[$fx_k] }',
-];
+// An ASCII suffix may start on a GBK trail byte. Include its preceding byte
+// in the ASCII check; tail's usual offset calculation skips that extra byte.
+const PS_BYTEREAD_FN = [
+  'function fx-byteread($p, $n, $suffix) {',
+  '  if ($suffix -and $n) { $n++ }',
+  '  $file = [IO.File]::OpenRead($p)',
+  '  try {',
+  '    $size = $file.Length',
+  '    $buf = [byte[]]::new([Math]::Min($size, [long]$n))',
+  '    if ($suffix) { $file.Position = $size - $buf.Length }',
+  '    if ($file.Read($buf, 0, $buf.Length) -eq $buf.Length) {',
+  "      if ($size -eq $buf.Length -or ![regex]::IsMatch([Text.Encoding]::GetEncoding(28591).GetString($buf), '[^\\x00-\\x7f]')) { return ,$buf }",
+  '    }',
+  '  } finally { $file.Dispose() }',
+  '  return ,([IO.File]::ReadAllBytes($p))',
+  '}',
+].join('\n');
+
+function byteSource(stdinFile: boolean | undefined, preview: 'head' | 'tail' | false): string[] {
+  const read = (file: string) => preview
+    ? 'fx-byteread ' + file + ' $fx_count ' + pb(preview === 'tail')
+    : '[IO.File]::ReadAllBytes(' + file + ')';
+  return [
+    stdinFile
+      ? "  if ($fx_g -eq '-') { $fx_bytes = [byte[]]@(); if ($fx_items.Count) { $fx_bytes = " + read('$fx_items[0]') + "; $fx_items = @() }; $fx_disp = 'standard input' }"
+      : "  if ($fx_g -eq '-') { $fx_bytes = [Text.Encoding]::UTF8.GetBytes((fx-stdinraw $fx_items)); $fx_disp = 'standard input' }",
+    '  else { $fx_bytes = ' + read('$fx_g') + '; $fx_disp = $fx_names[$fx_k] }',
+  ];
+}
 
 /** Interpret \n \t \r \\ escapes (echo -e, printf %b). */
 const PS_UNESQ_FN = [
@@ -616,11 +642,13 @@ const head: Handler = (args, ctx) => {
     '$fx_first = $true',
   );
   if (bytesMode) {
+    const preview = !dropLast && Number(countLit) <= 65536 && (ctx.stdinFile || operandWords.length > 0);
+    if (preview) lines.push(PS_BYTEREAD_FN);
     lines.push(
       '$fx_out = New-Object System.Text.StringBuilder',
       'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
       '  $fx_g = $fx_srcs[$fx_k]',
-      ...byteSource(ctx.stdinFile),
+      ...byteSource(ctx.stdinFile, preview && 'head'),
       '  if ($fx_hdr) {',
       '    if (-not $fx_first) { [void]$fx_out.Append([string][char]10) }',
       "    [void]$fx_out.Append('==> ' + $fx_disp + ' <==' + [string][char]10)",
@@ -843,11 +871,13 @@ const tail: Handler = (args, ctx) => {
     '$fx_first = $true',
   );
   if (bytesMode) {
+    const preview = !fromByte && Number(countLit) <= 65536 && (ctx.stdinFile || operandWords.length > 0);
+    if (preview) lines.push(PS_BYTEREAD_FN);
     lines.push(
       '$fx_out = New-Object System.Text.StringBuilder',
       'for ($fx_k = 0; $fx_k -lt $fx_srcs.Count; $fx_k++) {',
       '  $fx_g = $fx_srcs[$fx_k]',
-      ...byteSource(ctx.stdinFile),
+      ...byteSource(ctx.stdinFile, preview && 'tail'),
       '  if ($fx_hdr) {',
       '    if (-not $fx_first) { [void]$fx_out.Append([string][char]10) }',
       "    [void]$fx_out.Append('==> ' + $fx_disp + ' <==' + [string][char]10)",
@@ -969,8 +999,6 @@ const wc: Handler = (args, ctx) => {
     '    $fx_txt = fx-stdinraw $fx_items',
     ...(pl ? [
       "    $fx_nl = $fx_txt.Length - $fx_txt.Replace([string][char]10, '').Length",
-      // Only stdin counts an unterminated final row.
-      "    if ($fx_txt -ne '' -and -not $fx_txt.EndsWith([string][char]10)) { $fx_nl++ }",
     ] : []),
     ...(pc ? ['    $fx_bc = [System.Text.Encoding]::UTF8.GetByteCount($fx_txt)'] : []),
     row,

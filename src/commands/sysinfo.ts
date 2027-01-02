@@ -2745,10 +2745,13 @@ const readCmd: Handler = (args, ctx) => {
   if (names.length === 0) names.push('REPLY');
   const first = names[0];
   return [
-    ctx.hasStdin
-      ? "$fx_line = ([string](@($input) | Select-Object -First 1) -split '\\r\\n?|\\n', 2)[0]"
-      : "$fx_line = ''",
-    ctx.hasStdin ? '' : '$script:fx_exit = 1',
+    ctx.hasStdin ? '$fx_line = [string](@($input)[0])' : "$fx_line = ''",
+    // EOF still assigns the partial record, but only a consumed LF means success.
+    '$fx_lf = $fx_line.IndexOf([char]10)',
+    'if ($fx_lf -lt 0) { $script:fx_exit = 1 } else {',
+    '  if ($fx_lf -gt 0 -and $fx_line[$fx_lf - 1] -eq [char]13) { $fx_lf-- }',
+    '  $fx_line = $fx_line.Substring(0, $fx_lf)',
+    '}',
     names.length === 1
       ? [
           "Set-Item -LiteralPath ('Env:\\' + " + psStr(first) + ') -Value $fx_line -Confirm:$false',

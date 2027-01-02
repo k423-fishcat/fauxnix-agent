@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -34,6 +34,35 @@ describe.skipIf(!runnable)('pipeline trailing newline on Windows (#271)', { time
     if (directory) rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const run = (command: string) => session.run(translateCommandList(parseCommand(command)), { cwd: directory });
+
+  it('counts only LF in raw payloads and keeps the terminator on a single line object', async () => {
+    writeFileSync(join(directory, 'partial'), 'a\nb');
+    for (const command of [
+      "printf 'a\\nb' | wc -l",
+      'cat partial | wc -l',
+      'find . -name partial | wc -l',
+      "printf 'hit\\n' | grep hit | wc -l",
+      "printf 'hit\\n' | grep hit | cat | wc -l",
+      "printf 'hit\\n' | grep hit | head -1 | tail -1 | wc -l",
+      "printf 'a\\n' | while read x; do echo \"$x\"; done | wc -l",
+      "node -e 'console.log(1)' | wc -l",
+    ]) {
+      expect(await run(command), command).toMatchObject({ stdout: '1\n', stderr: '', exitCode: 0 });
+    }
+    expect(await run("node -e 'process.stdout.write(\"x\")' | wc -l"))
+      .toMatchObject({ stdout: '0\n', stderr: '', exitCode: 0 });
+  });
+
+  it('read assigns partial input at EOF but succeeds only when it reads a complete line', async () => {
+    for (const [text, expected] of [['abc', '1/abc\n'], ['', '1/\n'], ['\n', '0/\n'], ['a\r\nb', '0/a\n']]) {
+      writeFileSync(join(directory, 'record'), text);
+      expect(await run('read -r line < record; echo "$?/$line"'), JSON.stringify(text))
+        .toMatchObject({ stdout: expected, stderr: '', exitCode: 0 });
+    }
+    expect(await run('read -r line < /dev/null')).toMatchObject({ exitCode: 1, stderr: '' });
+    expect(await run('printf partial | read -r line')).toMatchObject({ exitCode: 1, stderr: '' });
+    expect(await run("printf 'hit\\n' | grep hit | read -r line")).toMatchObject({ exitCode: 0, stderr: '' });
+  });
 
   it.each([
     ['echo hi | cat | wc -c', '3\n'],
