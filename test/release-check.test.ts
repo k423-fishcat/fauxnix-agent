@@ -40,11 +40,12 @@ function runCheckerEnv(extraEnv: NodeJS.ProcessEnv, ...args: string[]) {
   });
 }
 
-function installStubVitest(lines: string[]): void {
+function installStubVitest(names: string[]): void {
   const dir = join(fixture, 'node_modules', 'vitest');
   mkdirSync(dir, { recursive: true });
-  const body = lines.map((line) => `console.log(${JSON.stringify(line)});`).join('\n');
-  writeFileSync(join(dir, 'vitest.mjs'), `${body}\nprocess.exit(0);\n`);
+  const tests = names.map(name => ({ name }));
+  writeFileSync(join(dir, 'vitest.mjs'), `if (!process.argv.includes('--json')) process.exit(1);
+console.log(JSON.stringify(${JSON.stringify(tests)}));\n`);
 }
 
 function writeCountReadme(count: string): void {
@@ -211,9 +212,9 @@ describe('release-check', () => {
     expect(result.status).toBe(0);
   });
 
-  it('accepts a README count that matches the stub vitest list on the oracle lane', () => {
+  it('counts a multiline test name once on the oracle lane', () => {
     writeCountReadme('3');
-    installStubVitest(['test/a.test.ts > one', 'test/a.test.ts > two', 'test/b.test.ts > three']);
+    installStubVitest(['test/a.test.ts > one\ncontinued', 'test/a.test.ts > two', 'test/b.test.ts > three']);
     const result = runCheckerEnv({ FAUXNIX_RELEASE_CHECK_TEST_COUNT: '1' });
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('release check passed');

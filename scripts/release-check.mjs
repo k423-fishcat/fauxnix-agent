@@ -137,18 +137,24 @@ export function checkRelease(root = packageRoot, { requireTag = false } = {}) {
       } else if (process.env.FAUXNIX_RELEASE_CHECK_TEST_COUNT === '1') {
         const listed = spawnSync(
           process.execPath,
-          ['node_modules/vitest/vitest.mjs', 'list', '--disable-console-intercept'],
+          ['node_modules/vitest/vitest.mjs', 'list', '--disable-console-intercept', '--json'],
           { cwd: root, encoding: 'utf8', windowsHide: true },
         );
         if (listed.error || listed.status !== 0) {
           problems.push(`could not count tests via vitest list: ${listed.error?.message ?? listed.stderr}`);
         } else {
-          const actual = listed.stdout.trim().split(/\r?\n/).filter(Boolean).length;
-          const advertised = Number(countSentence[2].replace(/,/g, ''));
-          if (advertised !== actual) {
-            problems.push(
-              `README.md advertises ${advertised} automated tests, vitest collects ${actual}`,
-            );
+          // Shell fixtures can put several lines in a single test name.
+          try {
+            const tests = JSON.parse(listed.stdout);
+            if (!Array.isArray(tests)) throw new Error('expected a JSON array');
+            const advertised = Number(countSentence[2].replace(/,/g, ''));
+            if (advertised !== tests.length) {
+              problems.push(
+                `README.md advertises ${advertised} automated tests, vitest collects ${tests.length}`,
+              );
+            }
+          } catch (error) {
+            problems.push(`could not parse vitest list --json: ${error.message}`);
           }
         }
       }

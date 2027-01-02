@@ -54,12 +54,13 @@ The installer writes an absolute Node path and the path to this checkout's `dist
 - **Directories.** Set `cwd` for a one-off project switch. A batch starts there once; `cd` affects later steps. The original directory and directory history return even after a failed command. Without `cwd`, `cd` persists. Exports and `$?` persist either way.
 - **Arguments.** Use `D:/work` in native argv. `cd` and `cwd` also accept `/d/work`. With `exec`, pass one string per argument, no shell quotes. Stdin ends at EOF without an added newline. Use `bash` for `.cmd` and `.bat` shims.
 - **Search.** For independent queries use `stop_on_error: false` in `bash_batch`: `rg` exits 1 when nothing matches. Keep the default for dependent steps. Before a pipe, `2>/dev/null` suppresses diagnostics and `2>&1` merges them into the input of the next stage.
+- **Large logs.** Prefer `wc -l app.log` or `wc -l < app.log` to `cat app.log | wc -l`. MCP counts line feeds in chunks without decoding the file or starting PowerShell.
 - **Output.** Long text previews show the beginning and end. For exact output use `structuredContent` and check `exitCode`, `timedOut`, `cancelled` and `truncated`. Default caps are 256 KiB stdout and 64 KiB stderr, shared across a batch. The default timeout is 120 seconds.
 - **Compatibility.** Bash syntax is translated to PowerShell, not executed by GNU Bash. Check the [supported commands](docs/command-specs.md) and [known differences](docs/compatibility.md) before porting a script.
 
 ## Development and origin
 
-This checkout is **v2.4.0**. **110 translated commands · 2,143 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
+This checkout is **v2.4.0**. **110 translated commands · 2,122 automated tests** in the Windows x64 reference configuration. See [contributing](CONTRIBUTING.md) for local checks and [the changelog](CHANGELOG.md) for changes in this fork.
 
 Compare two built checkouts with `node scripts/benchmark-runtime-workloads.mjs D:/baseline .`. The benchmark checks output and times warm sessions, including a 256 KiB host response, `wc -l` on 8 MiB and `tail -20` on 1 MiB and 8 MiB logs. Timings exclude startup, translation and MCP transport.
 
