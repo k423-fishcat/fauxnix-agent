@@ -172,6 +172,32 @@ describe('installer config compatibility', () => {
     expect(hasCodexFauxnix('[ mcp_servers . shell ]\ncommand = "fauxnix"\n')).toBe(true);
   });
 
+  it.each([
+    ['an intervening setting', 'enabled = false\nargs = ["mcp"]\n'],
+    ['another server', 'args = [\'mcp\']\n\n[mcp_servers.other]\ncommand = "other"\nargs = ["mcp"]\n'],
+  ])('does not rewrite a custom Codex launcher across %s', (_, tail) => {
+    const home = tempHome();
+    const path = join(home, 'config.toml');
+    const original = '[mcp_servers.fauxnix]\ncommand = "fauxnix"\n' + tail;
+    writeFileSync(path, original);
+    const report = runInstall(['--codex'], { home, env: { CODEX_HOME: home } });
+    expect(report.ok).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+
+  it('upgrades only the old Codex launcher, preserving BOM, CRLF and the next table', () => {
+    const home = tempHome();
+    const path = join(home, 'config.toml');
+    const header = '\uFEFF[mcp_servers.fauxnix]\r\n';
+    const next = '\r\n[mcp_servers.other]\r\ncommand = "other"\r\nargs = ["mcp"]\r\n';
+    writeFileSync(path, header + 'command = "fauxnix"\r\nargs = ["mcp"]\r\n' + next);
+    const report = runInstall(['--codex'], { home, env: { CODEX_HOME: home } });
+    expect(report.ok).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(
+      header + `command = '${process.execPath}'\r\nargs = ['${join(process.cwd(), 'dist', 'index.js')}', 'mcp']\r\n` + next,
+    );
+  });
+
   it('does not confuse neighboring TOML tables with the MCP server table', () => {
     expect(hasCodexFauxnix('[ mcp_servers . other ]\ncommand = "other"\n[tool]\ncommand = "fauxnix"\n')).toBe(false);
   });

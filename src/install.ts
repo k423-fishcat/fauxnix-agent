@@ -317,7 +317,7 @@ function tomlTable(nl: string, launch: McpLaunchTuple): string {
  * table. Anything else (user-edited, differently spelled) is left alone.
  */
 function upgradeCodexLegacyTable(text: string, launch: McpLaunchTuple): string | undefined {
-  const re = /(\[mcp_servers\.fauxnix\][^\[]*?)^[ \t]*command[ \t]*=[ \t]*"fauxnix"[ \t]*$[\s\S]*?^[ \t]*args[ \t]*=[ \t]*\["mcp"\][ \t]*$/m;
+  const re = /^(\uFEFF?[ \t]*\[mcp_servers\.fauxnix\][ \t]*\r?\n)[ \t]*command[ \t]*=[ \t]*"fauxnix"[ \t]*\r?\n[ \t]*args[ \t]*=[ \t]*\["mcp"\][ \t]*$/m;
   if (!re.test(text)) return undefined;
   const nl = text.includes('\r\n') ? '\r\n' : '\n';
   return text.replace(re, (_m, head: string) =>

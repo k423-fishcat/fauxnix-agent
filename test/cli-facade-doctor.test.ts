@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { fixtureDoctorReport } from './doctor-fixture.js';
 import { facadeVersionOption } from '../src/facade.js';
@@ -46,6 +47,14 @@ describe('CLI help and argv quoting (#259)', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("@('a  b')");
   });
+
+  it.skipIf(process.platform !== 'win32')('keeps empty arguments in native argv', async () => {
+    const args = ['', 'A', '', 'B', ''];
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      '--import', 'tsx', 'src/index.ts', 'node', '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', ...args,
+    ], { timeout: facadeDeadline });
+    expect(JSON.parse(stdout)).toEqual(args);
+  }, facadeDeadline + 5_000);
 
   it('passes a single-token command line through verbatim', () => {
     const r = cli(['translate', 'echo a  b']);

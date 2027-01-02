@@ -48,7 +48,7 @@ Notes:
  * is single-quoted — `fauxnix translate echo "a  b"` keeps the double space.
  */
 function shellQuoteWord(s: string): string {
-  if (/^[A-Za-z0-9_@%+=:,./-]*$/.test(s)) return s;
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
