@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -17,8 +17,14 @@ vi.mock('../src/executor.js', () => ({
   cleanupSessionStateSync: vi.fn(),
 }));
 
+vi.mock('../src/facade-launch.js', () => ({
+  installClaudeShell: vi.fn(async () => []),
+  uninstallClaudeShell: vi.fn(async () => []),
+}));
+
 import { runCli } from '../src/cli.js';
 import { hasCodexFauxnix } from '../src/doctor.js';
+import { installClaudeShell, uninstallClaudeShell } from '../src/facade-launch.js';
 import { runFacade } from '../src/facade.js';
 import { runInstall } from '../src/install.js';
 
@@ -40,6 +46,7 @@ afterEach(() => {
   if (savedArg0 === undefined) delete process.env.FAUXNIX_ARG0;
   else process.env.FAUXNIX_ARG0 = savedArg0;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -150,7 +157,83 @@ describe('facade one-shot robustness', () => {
   });
 });
 
+describe('Claude shell installer arguments', () => {
+  beforeEach(() => {
+    vi.mocked(installClaudeShell).mockClear();
+    vi.mocked(uninstallClaudeShell).mockClear();
+    process.exitCode = undefined;
+  });
+
+  it.each([
+    ['--claude-shell', '--help'],
+    ['-h', '--claude-shell-off'],
+  ])('shows help for %s %s without changing the launcher', async (...args) => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runCli(['install', ...args]);
+    expect(log).toHaveBeenCalledWith('Usage:');
+    expect(process.exitCode).toBeUndefined();
+    expect(installClaudeShell).not.toHaveBeenCalled();
+    expect(uninstallClaudeShell).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['--claude-shell-off', '--claude-shell'],
+    ['--codex', '--claude-shell-off'],
+    ['--claude-shell', '--unknown'],
+  ])('rejects %s %s without changing the launcher', async (...args) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const home = tempHome();
+    vi.stubEnv('CODEX_HOME', home);
+    await runCli(['install', ...args]);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(join(home, 'config.toml'))).toBe(false);
+    expect(installClaudeShell).not.toHaveBeenCalled();
+    expect(uninstallClaudeShell).not.toHaveBeenCalled();
+  });
+
+  it('accepts each shell action on its own', async () => {
+    await runCli(['install', '--claude-shell']);
+    expect(installClaudeShell).toHaveBeenCalledOnce();
+    expect(uninstallClaudeShell).not.toHaveBeenCalled();
+    await runCli(['install', '--claude-shell-off']);
+    expect(installClaudeShell).toHaveBeenCalledOnce();
+    expect(uninstallClaudeShell).toHaveBeenCalledOnce();
+    expect(process.exitCode).toBeUndefined();
+  });
+});
+
 describe('installer config compatibility', () => {
+  it.each([
+    { command: ['fauxnix', 'mcp'] },
+    { command: 'fauxnix', args: ['mcp'] },
+  ])('keeps OpenCode settings when upgrading $command', (launcher) => {
+    const home = tempHome();
+    mkdirSync(join(home, 'opencode'));
+    const path = join(home, 'opencode', 'opencode.json');
+    const settings = { type: 'local', enabled: false, environment: { FAUXNIX_PS: 'pwsh' }, timeout: 60_000 };
+    const fauxnix = { ...settings, ...launcher };
+    writeFileSync(path, JSON.stringify({ mcp: { servers: { fauxnix } } }));
+    const report = runInstall(['--opencode'], { home, env: { XDG_CONFIG_HOME: home } });
+    expect(report.ok).toBe(true);
+    expect(JSON.parse(readFileSync(path, 'utf8')).mcp.servers.fauxnix).toEqual({
+      ...settings, command: [process.execPath, join(process.cwd(), 'dist', 'index.js'), 'mcp'],
+    });
+  });
+
+  it.each([
+    { command: ['fauxnix', 'mcp', '--custom'] },
+    { command: 'fauxnix', args: ['mcp', '--custom'] },
+  ])('leaves custom OpenCode arguments untouched for $command', (launcher) => {
+    const home = tempHome();
+    mkdirSync(join(home, 'opencode'));
+    const path = join(home, 'opencode', 'opencode.json');
+    const original = JSON.stringify({ mcp: { fauxnix: { type: 'local', ...launcher } } });
+    writeFileSync(path, original);
+    const report = runInstall(['--opencode'], { home, env: { XDG_CONFIG_HOME: home } });
+    expect(report.ok).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+
   it.each([
     '[ mcp_servers . fauxnix ]',
     '["mcp_servers"."fauxnix"]',

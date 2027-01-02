@@ -93,6 +93,9 @@ function parseHarnessFlags(argv: string[]): {
   const harnesses: HarnessName[] = [];
   const seen = new Set<HarnessName>();
   for (const a of argv) {
+    if (a === '--claude-shell' || a === '--claude-shell-off') {
+      return { error: `run fauxnix install ${a} on its own`, harnesses: [] };
+    }
     if (!a.startsWith('--') || a === '--') {
       return { error: `unknown argument: ${a}`, harnesses: [] };
     }
@@ -111,7 +114,7 @@ function isHarness(s: string): s is HarnessName {
 }
 
 function installUsageLines(): string[] {
-  return ['Usage:', '  ' + INSTALL_USAGE];
+  return ['Usage:', '  ' + INSTALL_USAGE, '  fauxnix install --claude-shell|--claude-shell-off'];
 }
 
 function installHarness(name: HarnessName, ctx: Ctx, launch: McpLaunchTuple): One {
@@ -255,13 +258,15 @@ function patchOpenCode(path: string, launch: McpLaunchTuple): One {
   const payload = { type: 'local', command: [launch.command, ...launch.args] };
   const slot = isServerMap(mcp.servers) ? (mcp.servers as Record<string, unknown>) : mcp;
   const where = isServerMap(mcp.servers) ? 'mcp.servers.fauxnix' : 'mcp.fauxnix';
-  const current = slot.fauxnix;
+  const current = slot.fauxnix as Record<string, unknown> | undefined;
   if (current != null && !isLegacyFauxnixCommand(current)) {
     return { ok: true, line: `opencode: already configured (${path})` };
   }
   const change =
     current == null ? `added ${where}` : `upgraded ${where} to the spawn-safe absolute launcher (#252)`;
-  slot.fauxnix = payload;
+  // OpenCode includes the arguments in command, not a separate args field.
+  const { args: _args, ...settings } = current ?? {};
+  slot.fauxnix = { ...settings, ...payload };
   return writeJson(path, data, 'opencode', existed, change);
 }
 

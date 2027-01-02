@@ -43,9 +43,13 @@ export function sameMcpLaunchTuple(value: unknown, expected: McpLaunchTuple): bo
   );
 }
 
-/** The pre-#252 config form: `{ command: "fauxnix", args: ["mcp"] }`. */
+/** Only migrate the exact pre-#252 launcher, including OpenCode's array form. */
 export function isLegacyFauxnixCommand(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const rec = value as Record<string, unknown>;
-  return rec.command === 'fauxnix' || (Array.isArray(rec.command) && rec.command[0] === 'fauxnix');
+  if (Array.isArray(rec.command)) {
+    return rec.args === undefined && rec.command.length === 2 &&
+      rec.command[0] === 'fauxnix' && rec.command[1] === 'mcp';
+  }
+  return sameMcpLaunchTuple(rec, { command: 'fauxnix', args: ['mcp'] });
 }

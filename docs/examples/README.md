@@ -14,6 +14,8 @@ Build once with `npm ci` in a [local checkout](../../README.md#start-from-source
 
 For dsh, the installer looks for existing web and headless profile patches first. If another tool generates your configuration, update its source rather than editing the generated file.
 
+OpenCode upgrades keep settings such as `enabled`, `environment` and `timeout`. Run `install --claude-shell` or `install --claude-shell-off` separately from MCP setup. Adding `--help` prints usage without changing the launcher.
+
 Restart the client. Use `node dist/index.js doctor` to inspect the installation. If you move the checkout or change Node installations, check the saved paths.
 
 ## Keep two installations

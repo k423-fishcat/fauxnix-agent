@@ -102,12 +102,12 @@ export async function runCli(argv: string[]): Promise<void> {  if (argv.length =
   }
 
   if (verb === 'install') {
-    if (rest.includes('--claude-shell')) {
+    if (rest.length === 1 && rest[0] === '--claude-shell') {
       // Experimental: bash.exe facade launcher (RFC: docs/rfc-bash-facade.md)
       for (const line of await installClaudeShell()) console.log(line);
       return;
     }
-    if (rest.includes('--claude-shell-off')) {
+    if (rest.length === 1 && rest[0] === '--claude-shell-off') {
       for (const line of await uninstallClaudeShell()) console.log(line);
       return;
     }
