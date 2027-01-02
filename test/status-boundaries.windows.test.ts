@@ -34,7 +34,7 @@ describe.skipIf(!runnable)('status boundaries on Windows', { timeout: 30000 }, (
     expect(result.exitCode).toBe(exitCode);
   });
 
-  it.each(statusBoundaryCases)('matches Bash in one generated spawn script: %s', (command, stdout, exitCode) => {
+  it.each(statusBoundaryCases)('matches Bash in one generated spawn script: %s', async (command, stdout, exitCode) => {
     // An enclosing compound keeps the whole list in one generated script,
     // independently exercising inline boundaries instead of host segments.
     const [plan] = translateCommandList(parseCommand(`if true; then ${command}; fi`));
@@ -43,6 +43,8 @@ describe.skipIf(!runnable)('status boundaries on Windows', { timeout: 30000 }, (
     const result = spawnSync(selection.executable, [...POWERSHELL_ARGS, '-File', script], {
       encoding: 'utf8', timeout: 10000,
     });
+    // Let Vitest process worker messages between synchronous PowerShell launches.
+    await new Promise(resolve => setImmediate(resolve));
     expect(result.error).toBeUndefined();
     expect(result.stderr).toBe('');
     expect(result.stdout.replace(/\r\n/g, '\n')).toBe(stdout);
